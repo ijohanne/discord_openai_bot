@@ -125,6 +125,60 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
+async fn large_tool_catalog_does_not_raise_the_tool_result_limit() {
+    let app = App::new(
+        Config::default(),
+        Secrets::fixture(&[]),
+        Db::fixture().await,
+        "form-token".into(),
+    )
+    .unwrap();
+    let url = serve(Router::new().route(
+        "/mcp",
+        post(|Json(request): Json<Value>| async move {
+            let result = match request["method"].as_str().unwrap() {
+                "initialize" => {
+                    json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}})
+                }
+                "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                "tools/list" => json!({"tools": [{
+                    "name": "lookup",
+                    "inputSchema": {"type": "object"},
+                    "outputSchema": {"type": "object", "description": "x".repeat(750_000)},
+                    "annotations": {"readOnlyHint": true}
+                }]}),
+                "tools/call" => json!({"structuredContent": {"text": "x".repeat(300_000)}}),
+                method => panic!("Unexpected MCP method {method}"),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
+        }),
+    ))
+    .await;
+    let mut catalog = crate::mcp::Catalog::discover(
+        &app.http,
+        &format!("{url}/mcp").parse().unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(catalog.tools.len(), 1);
+    assert!(catalog.tools[0].read_only);
+    assert_eq!(
+        catalog
+            .call(
+                "lookup",
+                &Default::default(),
+                Default::default(),
+                &app.secrets,
+                1000,
+            )
+            .await,
+        Err("MCP response exceeded the transport size limit")
+    );
+}
+
+#[tokio::test]
 async fn dashboard_discovers_discord_choices_and_saves_the_verified_channel() {
     let discord_api = serve(
         Router::new()

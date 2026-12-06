@@ -9,6 +9,7 @@ use url::Url;
 use crate::config::{Endpoint, Result, Secrets, ToolPolicy, redact_json};
 
 const MAX_WIRE_BYTES: usize = 262_144;
+const MAX_CATALOG_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 pub struct Catalog {
@@ -80,7 +81,7 @@ impl Session {
             }))
             .await?;
         session.session_id = response.headers().get("mcp-session-id").cloned();
-        let init = rpc_result(read_rpc(response, 0).await?)?;
+        let init = rpc_result(read_rpc(response, 0, MAX_WIRE_BYTES).await?)?;
         let version = init["protocolVersion"]
             .as_str()
             .ok_or("Missing MCP protocol version")?;
@@ -147,7 +148,12 @@ impl Session {
                 "jsonrpc": "2.0", "id": id, "method": method, "params": params
             }))
             .await?;
-        rpc_result(read_rpc(response, id).await?)
+        let limit = if method == "tools/list" {
+            MAX_CATALOG_PAGE_BYTES
+        } else {
+            MAX_WIRE_BYTES
+        };
+        rpc_result(read_rpc(response, id, limit).await?)
     }
 }
 
@@ -363,7 +369,7 @@ fn rpc_result(mut value: Value) -> Result<Value> {
         .ok_or("Missing MCP result")
 }
 
-async fn read_rpc(mut response: Response, id: u64) -> Result<Value> {
+async fn read_rpc(mut response: Response, id: u64, max_bytes: usize) -> Result<Value> {
     let sse = response
         .headers()
         .get(CONTENT_TYPE)
@@ -378,7 +384,7 @@ async fn read_rpc(mut response: Response, id: u64) -> Result<Value> {
         .map_err(|_| "Could not read the MCP response")?
     {
         consumed += chunk.len();
-        if consumed > MAX_WIRE_BYTES {
+        if consumed > max_bytes {
             return Err("MCP response exceeded the transport size limit");
         }
         buffer.extend_from_slice(&chunk);
