@@ -17,7 +17,7 @@ use crate::{
     config::{Config, Secrets},
     db::Db,
     schedules::{Recurrence, Schedule, execute_next},
-    workflow::App,
+    workflow::{App, MODEL_OUTPUT_LIMIT},
 };
 
 #[derive(Default)]
@@ -79,6 +79,7 @@ async fn responses(
     );
     assert_eq!(body["input"][0]["role"], "user");
     assert_eq!(body["store"], false);
+    assert_eq!(body["max_output_tokens"], 16_384);
     assert!(
         !body["instructions"]
             .as_str()
@@ -122,6 +123,106 @@ async fn serve(router: Router) -> String {
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     url
+}
+
+#[tokio::test]
+async fn records_usage_when_openai_runs_out_of_output_tokens() {
+    let responses_url = serve(Router::new().route(
+        "/responses",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["max_output_tokens"], 1024);
+            Json(json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "model": "gpt-6-luna",
+                "output": [{"type":"message","role":"assistant","content":[
+                    {"type":"output_text","text":"An unfinished ranking"}
+                ]}],
+                "usage": {"input_tokens": 120, "output_tokens": 1024}
+            }))
+        }),
+    ))
+    .await;
+    let config = toml::from_str("[limits]\nmax_output_tokens = 1024").unwrap();
+    let app = App::with_test_responses(
+        App::new(
+            config,
+            Secrets::fixture(&[("OPENAI_API_KEY", "synthetic-openai-credential")]),
+            Db::fixture().await,
+            "form-token".into(),
+        )
+        .unwrap(),
+        format!("{responses_url}/responses"),
+    );
+    let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
+    let failure = app
+        .answer(&attempt, "Show the bottom 20 players.", Requester::Preview)
+        .await
+        .unwrap_err();
+    assert_eq!(failure, MODEL_OUTPUT_LIMIT);
+    app.db.finish(attempt.id, Some(failure)).await.unwrap();
+
+    let stats = app.db.overview(7).await.unwrap();
+    assert_eq!(stats.recent[0].failure.as_deref(), Some(MODEL_OUTPUT_LIMIT));
+    assert_eq!((stats.models[0].input, stats.models[0].output), (120, 1024));
+}
+
+#[tokio::test]
+async fn long_rankings_are_delivered_in_order_without_truncation() {
+    let fixture = Arc::new(Fixture::default());
+    let discord_url = serve(
+        Router::new()
+            .route(
+                "/channels/42/messages",
+                post(
+                    |State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                        fixture.requests.lock().unwrap().push(body);
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&fixture)),
+    )
+    .await;
+    let config = toml::from_str("[limits]\nmax_reply_chars = 64").unwrap();
+    let app = App::with_test_discord(
+        App::new(
+            config,
+            Secrets::fixture(&[("DISCORD_BOT_TOKEN", "synthetic-discord-credential")]),
+            Db::fixture().await,
+            "form-token".into(),
+        )
+        .unwrap(),
+        discord_url,
+    );
+    let ranking = (1..=20)
+        .map(|rank| format!("{rank}. Player {rank:02} — {rank} points"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    crate::discord::post(&app, 42, "500", &ranking)
+        .await
+        .unwrap();
+
+    let messages = fixture.requests.lock().unwrap();
+    assert!(messages.len() > 1);
+    for (index, message) in messages.iter().enumerate() {
+        let expected_nonce = if index == 0 {
+            "500".to_owned()
+        } else {
+            format!("500.{index:x}")
+        };
+        assert_eq!(message["nonce"], expected_nonce);
+        assert_eq!(message["enforce_nonce"], true);
+        assert_eq!(message["allowed_mentions"]["parse"], json!([]));
+        assert!(message["content"].as_str().unwrap().encode_utf16().count() <= 64);
+    }
+    let posted = messages
+        .iter()
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(posted, ranking);
 }
 
 #[tokio::test]

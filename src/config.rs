@@ -84,8 +84,8 @@ impl Default for Limits {
             timeout_seconds: 45,
             max_tool_calls: 4,
             max_tool_result_bytes: 4096,
-            max_output_tokens: 1024,
-            max_reply_chars: 1800,
+            max_output_tokens: 16_384,
+            max_reply_chars: 2000,
             max_concurrent: 4,
         }
     }
@@ -195,7 +195,7 @@ impl Config {
         if !(5..=180).contains(&limits.timeout_seconds)
             || limits.max_tool_calls > 12
             || !(256..=16_384).contains(&limits.max_tool_result_bytes)
-            || !(128..=4096).contains(&limits.max_output_tokens)
+            || !(128..=32_768).contains(&limits.max_output_tokens)
             || !(64..=2000).contains(&limits.max_reply_chars)
             || !(1..=16).contains(&limits.max_concurrent)
         {

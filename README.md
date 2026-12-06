@@ -6,6 +6,8 @@ A self-hosted Rust service that answers direct bot mentions and authorized DMs a
 
 Use an existing Discord application and invite its bot with **View Channel** and **Send Messages** in the intended channels. Leave Discord's privileged Message Content intent disabled. Discord makes the content of direct mentions and DMs available to the bot. Answers are ordinary messages so the bot can operate with Read Message History disabled. For threads, grant **Send Messages in Threads**. [Discord gateway documentation](https://docs.discord.com/developers/events/gateway#message-content-intent) · [Discord message permissions](https://docs.discord.com/developers/resources/message#create-message)
 
+Long answers are delivered in order across Discord messages. Set `limits.max_reply_chars` to control the length of each message and `limits.max_output_tokens` to control the separate OpenAI budget for reasoning and visible output.
+
 From a Git checkout on macOS or Linux, enter the development shell. The flake pins the 26.05 Darwin branch for Intel Macs and 26.11 for the other supported systems.
 
 ```fish

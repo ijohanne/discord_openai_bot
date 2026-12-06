@@ -18,7 +18,7 @@ use crate::{
     config::{Config, Result},
     db::Attempt,
     db::Db,
-    workflow::App,
+    workflow::{App, MODEL_OUTPUT_LIMIT},
 };
 
 #[derive(Default)]
@@ -199,13 +199,12 @@ async fn process(
         }
         Err(reason) => {
             finish(app, attempt.id, Some(reason)).await;
-            let _ = post(
-                app,
-                channel,
-                &nonce,
-                "I couldn’t complete that request. Please try again.",
-            )
-            .await;
+            let message = if reason == MODEL_OUTPUT_LIMIT {
+                "I ran out of room for that answer. Try asking for a shorter answer."
+            } else {
+                "I couldn’t complete that request. Please try again."
+            };
+            let _ = post(app, channel, &nonce, message).await;
         }
     }
 }
@@ -421,10 +420,52 @@ pub async fn channel_label(app: &App, key: ChannelKey) -> Result<String> {
 
 pub async fn post(app: &App, channel: u64, nonce: &str, content: &str) -> Result<()> {
     let path = format!("/channels/{channel}/messages");
-    let body = reply_body(nonce, content);
+    for (index, part) in message_parts(content, app.config.limits.max_reply_chars).enumerate() {
+        let body = if index == 0 {
+            reply_body(nonce, part)
+        } else {
+            reply_body(&format!("{nonce}.{index:x}"), part)
+        };
+        post_message(app, &path, &body).await?;
+    }
+    Ok(())
+}
+
+fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        text = text.trim_start();
+        if text.is_empty() {
+            return None;
+        }
+        let mut units = 0;
+        let overflow = text.char_indices().find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > max).then_some(index)
+        });
+        let end = if let Some(end) = overflow {
+            let prefix = &text[..end];
+            prefix
+                .rfind('\n')
+                .filter(|&line_break| line_break >= end / 2)
+                .or_else(|| {
+                    prefix
+                        .rfind(char::is_whitespace)
+                        .filter(|&space| space >= end / 2)
+                })
+                .unwrap_or(end)
+        } else {
+            text.len()
+        };
+        let (part, rest) = text.split_at(end);
+        text = rest;
+        Some(part.trim_end())
+    })
+}
+
+async fn post_message(app: &App, path: &str, body: &Value) -> Result<()> {
     for retry in 0..2 {
-        let response = request(app, Method::POST, &path)
-            .json(&body)
+        let response = request(app, Method::POST, path)
+            .json(body)
             .send()
             .await
             .map_err(|_| "Could not reach Discord for delivery")?;
@@ -550,5 +591,14 @@ mod tests {
         assert!(body.get("message_reference").is_none());
         assert_eq!(body["nonce"], "36");
         assert_eq!(body["enforce_nonce"], true);
+    }
+
+    #[test]
+    fn long_tokens_split_at_unicode_character_boundaries() {
+        let text = "😀".repeat(34);
+        let parts = message_parts(&text, 65).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].encode_utf16().count(), 64);
+        assert_eq!(parts.concat(), text);
     }
 }

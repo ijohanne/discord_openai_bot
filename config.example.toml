@@ -28,8 +28,8 @@ label = "#bot-test"
 # timeout_seconds = 45
 # max_tool_calls = 4
 # max_tool_result_bytes = 4096
-# max_output_tokens = 1024
-# max_reply_chars = 1800
+# max_output_tokens = 16384 # Includes reasoning tokens.
+# max_reply_chars = 2000 # Per Discord message. Longer answers are sent in order across messages.
 # max_concurrent = 4
 #
 # [prices."another-model"]
