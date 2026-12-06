@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod delivery;
+mod directory;
 
 const STYLESHEET: &str = include_str!("../templates/admin.css");
 
@@ -35,6 +36,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/mcp", get(mcp_page).post(mcp_action))
         .route("/mcp/oauth/callback", get(oauth_callback))
         .route("/groups", get(groups_page).post(group_action))
+        .route("/discord/servers", get(directory::servers))
+        .route(
+            "/discord/servers/{guild}/channels",
+            get(directory::channels),
+        )
+        .route("/discord/servers/{guild}/members", get(directory::members))
+        .route("/discord/users/{id}", get(directory::member_name))
         .route(
             "/channels",
             get(delivery::page).post(delivery::channel_action),
@@ -104,7 +112,7 @@ async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next)
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
+        HeaderValue::from_static("default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
     );
     response
 }

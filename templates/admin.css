@@ -134,6 +134,38 @@ small { color: var(--muted); }
 .form-section { display: grid; justify-items: start; gap: .6rem; padding: .1rem 1.15rem 1.2rem; }
 label { font-size: .86rem; font-weight: 590; }
 .form-section label:not(:first-of-type) { margin-top: .4rem; }
+[data-channel-picker][hidden], .member-picker[hidden] { display: none; }
+.member-picker, .manual-picker { width: 100%; min-width: 0; }
+.member-picker { display: grid; gap: .6rem; }
+.discord-select { position: relative; width: 100%; }
+.discord-select select { appearance: none; min-block-size: 2.75rem; padding-inline-end: 2.3rem; }
+.discord-select::after {
+  position: absolute;
+  inset-inline-end: .9rem;
+  inset-block-start: 50%;
+  width: .44rem;
+  height: .44rem;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+  content: "";
+}
+.manual-picker { color: var(--muted); font-size: .86rem; }
+.manual-picker > summary { cursor: pointer; padding-inline: 0; }
+.manual-picker .member-picker { padding-block-start: .7rem; }
+.delivery-add > .manual-picker { width: auto; margin: 0 1.15rem 1rem; }
+.delivery-add > .manual-picker .form-section { padding-inline: 0; padding-block-start: .7rem; }
+.picker-status { margin: 0; }
+.picker-status:empty { margin-block-start: -.6rem; }
+.member-list-label { margin: .35rem 0 0; font-weight: 590; }
+.member-results { list-style: none; margin: 0; padding: 0; }
+.member-results li { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .35rem 0; border-top: 1px solid var(--line); }
+.member-results li span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 43rem) {
+  .member-picker input, .member-picker select, [data-channel-picker] select { font-size: 1rem; }
+  .member-results button, [data-channel-picker] button { min-block-size: 2.75rem; }
+}
 input, textarea, select, button { font: inherit; }
 input:not([type="hidden"], [type="checkbox"]), select, textarea { width: 100%; min-width: 0; padding: .65rem .72rem; background: var(--ground); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; caret-color: var(--accent); }
 .check { display: flex; align-items: center; gap: .55rem; min-height: 2rem; }

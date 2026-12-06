@@ -74,18 +74,31 @@
     {% endfor %}
     <details class="connection delivery-add" {% if channels.is_empty() %}open{% endif %}>
       <summary>Add a channel</summary>
-      <form class="form-section group-edit" method="post" action="/channels">
+      <form class="form-section group-edit" method="post" action="/channels" data-channel-picker hidden>
         <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
-        <label for="channel-name">Channel label <small>(optional)</small></label>
-        <input id="channel-name" name="label" maxlength="80" autocomplete="off">
-        <label for="guild-id">Discord server ID</label>
-        <input id="guild-id" name="guild" inputmode="numeric" pattern="[0-9]+" maxlength="20" required aria-describedby="discord-ids">
-        <label for="channel-id">Discord channel ID</label>
-        <input id="channel-id" name="channel" inputmode="numeric" pattern="[0-9]+" maxlength="20" required aria-describedby="discord-ids">
-        <small id="discord-ids">Enable Discord Developer Mode to copy server and channel IDs.</small>
+        <label for="pick-guild">Discord server</label>
+        <div class="discord-select"><select id="pick-guild" name="guild" data-server required disabled></select></div>
+        <label for="pick-channel">Channel</label>
+        <div class="discord-select"><select id="pick-channel" name="channel" required disabled></select></div>
+        <p class="picker-status" role="status" data-picker-status></p>
+        <button type="button" data-picker-retry hidden>Retry Discord lookup</button>
         <label class="check"><input type="checkbox" name="replies" value="1" checked> Reply when directly mentioned</label>
-        <button class="primary" name="action" value="add">Add channel</button>
+        <button class="primary" name="action" value="add_from_discord" disabled>Add channel</button>
       </form>
+      <details class="manual-picker">
+        <summary>Enter channel IDs manually</summary>
+        <form class="form-section group-edit" method="post" action="/channels">
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <label for="channel-name">Channel label <small>(optional)</small></label>
+          <input id="channel-name" name="label" maxlength="80" autocomplete="off">
+          <label for="guild-id">Discord server ID</label>
+          <input id="guild-id" name="guild" inputmode="numeric" pattern="[0-9]+" maxlength="20" required>
+          <label for="channel-id">Discord channel ID</label>
+          <input id="channel-id" name="channel" inputmode="numeric" pattern="[0-9]+" maxlength="20" required>
+          <label class="check"><input type="checkbox" name="replies" value="1" checked> Reply when directly mentioned</label>
+          <button name="action" value="add">Add channel by ID</button>
+        </form>
+      </details>
     </details>
   </section>
   <section class="panel" id="scheduled-updates" aria-labelledby="schedules-heading">

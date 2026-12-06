@@ -125,6 +125,102 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
+async fn dashboard_discovers_discord_choices_and_saves_the_verified_channel() {
+    let discord_api = serve(
+        Router::new()
+            .route(
+                "/users/@me/guilds",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bot synthetic-discord-credential");
+                    Json(json!([{"id":"7","name":"Test Server"}]))
+                }),
+            )
+            .route(
+                "/guilds/7/channels",
+                get(|| async {
+                    Json(json!([
+                        {"id":"15","type":2,"name":"Voice"},
+                        {"id":"22","type":0,"name":"updates"}
+                    ]))
+                }),
+            )
+            .route(
+                "/guilds/7/members/search",
+                get(
+                    |axum::extract::Query(query): axum::extract::Query<
+                        std::collections::BTreeMap<String, String>,
+                    >| async move {
+                        assert_eq!(query["query"], "Ada & Co");
+                        Json(json!([
+                            {"nick":"Ada & Co","user":{"id":"44","username":"ada"}},
+                            {"user":{"id":"56","username":"bot","bot":true}}
+                        ]))
+                    },
+                ),
+            )
+            .route(
+                "/channels/22",
+                get(|| async { Json(json!({"id":"22","guild_id":"7","type":0,"name":"updates"})) }),
+            ),
+    )
+    .await;
+    let app = App::with_test_discord(
+        App::new(
+            Config::default(),
+            Secrets::fixture(&[
+                ("OPENAI_API_KEY", "synthetic-openai-credential"),
+                ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+                ("ADMIN_PASSWORD", "synthetic-admin-credential"),
+            ]),
+            Db::fixture().await,
+            "form-token".into(),
+        )
+        .unwrap(),
+        discord_api,
+    );
+    let admin_api = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::new();
+    let request = |path| {
+        client
+            .get(format!("{admin_api}{path}"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+    };
+    let private = client
+        .get(format!("{admin_api}/discord/servers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private.status(), StatusCode::UNAUTHORIZED);
+    for (path, expected) in [
+        ("/discord/servers", json!([{"id":"7","name":"Test Server"}])),
+        (
+            "/discord/servers/7/channels",
+            json!([{"id":"22","name":"#updates"}]),
+        ),
+        (
+            "/discord/servers/7/members?query=Ada+%26+Co",
+            json!([{"id":"44","name":"Ada & Co (@ada)"}]),
+        ),
+    ] {
+        let response = request(path).send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.json::<Value>().await.unwrap(), expected);
+    }
+    let response = client
+        .post(format!("{admin_api}/channels"))
+        .basic_auth("admin", Some("synthetic-admin-credential"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=form-token&guild=7&channel=22&action=add_from_discord&replies=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let channels = app.db.managed_channels(&app.config).await.unwrap();
+    assert_eq!(channels[0].label, "#updates");
+    assert!(channels[0].replies);
+}
+
+#[tokio::test]
 async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
     let fixture = Arc::new(Fixture::default());
     let deliveries = Arc::new(Mutex::new(Vec::new()));

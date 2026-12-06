@@ -7,6 +7,7 @@ use std::{
 };
 
 use reqwest::{Method, RequestBuilder, StatusCode};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt};
 use twilight_model::channel::{Message, message::MessageType};
@@ -241,22 +242,178 @@ fn request(app: &App, method: Method, path: &str) -> RequestBuilder {
         .timeout(Duration::from_secs(8))
 }
 
-pub async fn verify_channel(app: &App, key: ChannelKey) -> Result<()> {
-    let reply: Value = request(app, Method::GET, &format!("/channels/{}", key.channel))
+#[derive(Deserialize, Serialize)]
+pub struct DirectoryEntry {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DiscordChannel {
+    id: String,
+    guild_id: Option<String>,
+    name: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct DiscordMember {
+    nick: Option<String>,
+    user: DiscordUser,
+}
+
+#[derive(Deserialize)]
+struct DiscordUser {
+    id: String,
+    username: String,
+    global_name: Option<String>,
+    #[serde(default)]
+    bot: bool,
+}
+
+impl DiscordUser {
+    fn directory_entry(self, nickname: Option<String>) -> DirectoryEntry {
+        let display = nickname
+            .or(self.global_name)
+            .filter(|name| name != &self.username);
+        DirectoryEntry {
+            id: self.id,
+            name: match display {
+                Some(display) => format!("{display} (@{})", self.username),
+                None => format!("@{}", self.username),
+            },
+        }
+    }
+}
+
+async fn directory_get<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    let response = request
         .send()
         .await
-        .map_err(|_| "Could not reach Discord to verify the target channel")?
-        .error_for_status()
-        .map_err(|_| "Discord denied access to the target channel")?
+        .map_err(|_| "Could not reach Discord. Try again.")?;
+    match response.status() {
+        status if status.is_success() => {}
+        StatusCode::TOO_MANY_REQUESTS => {
+            return Err("Discord is rate limiting requests. Try again shortly.");
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+            return Err("The bot does not have access to this Discord resource.");
+        }
+        _ => return Err("Discord could not complete the request. Try again."),
+    }
+    response
         .json()
         .await
-        .map_err(|_| "Discord returned an invalid target channel")?;
-    if reply["guild_id"].as_str().and_then(|id| id.parse().ok()) != Some(key.guild)
-        || reply["id"].as_str().and_then(|id| id.parse().ok()) != Some(key.channel)
+        .map_err(|_| "Discord returned an invalid response.")
+}
+
+fn named_entries(app: &App, mut entries: Vec<DirectoryEntry>) -> Vec<DirectoryEntry> {
+    for entry in &mut entries {
+        entry.name = app.secrets.redact(&entry.name);
+    }
+    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    entries
+}
+
+pub async fn servers(app: &App) -> Result<Vec<DirectoryEntry>> {
+    let mut entries = Vec::new();
+    let mut after = None;
+    loop {
+        let path = match after {
+            Some(id) => format!("/users/@me/guilds?limit=200&after={id}"),
+            None => "/users/@me/guilds?limit=200".to_owned(),
+        };
+        let page: Vec<DirectoryEntry> = directory_get(request(app, Method::GET, &path)).await?;
+        let next = page
+            .iter()
+            .filter_map(|entry| entry.id.parse::<u64>().ok())
+            .max();
+        let complete = page.len() < 200;
+        entries.extend(page);
+        if complete {
+            return Ok(named_entries(app, entries));
+        }
+        after = Some(
+            next.filter(|id| *id > after.unwrap_or(0))
+                .ok_or("Discord returned an invalid server list.")?,
+        );
+    }
+}
+
+pub async fn channels(app: &App, guild: u64) -> Result<Vec<DirectoryEntry>> {
+    let channels: Vec<DiscordChannel> = directory_get(request(
+        app,
+        Method::GET,
+        &format!("/guilds/{guild}/channels"),
+    ))
+    .await?;
+    let entries = channels
+        .into_iter()
+        .filter_map(|channel| {
+            if !matches!(channel.kind, Some(0 | 5)) {
+                return None;
+            }
+            Some(DirectoryEntry {
+                id: channel.id,
+                name: format!("#{}", channel.name?),
+            })
+        })
+        .collect();
+    Ok(named_entries(app, entries))
+}
+
+pub async fn members(app: &App, guild: u64, query: &str) -> Result<Vec<DirectoryEntry>> {
+    let params = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", query)
+        .append_pair("limit", "25")
+        .finish();
+    let path = format!("/guilds/{guild}/members/search?{params}");
+    let members: Vec<DiscordMember> = directory_get(request(app, Method::GET, &path)).await?;
+    let entries = members
+        .into_iter()
+        .filter(|member| !member.user.bot)
+        .map(|member| member.user.directory_entry(member.nick))
+        .collect();
+    Ok(named_entries(app, entries))
+}
+
+pub async fn member_name(app: &App, id: u64) -> Result<DirectoryEntry> {
+    let user: DiscordUser =
+        directory_get(request(app, Method::GET, &format!("/users/{id}"))).await?;
+    let mut entry = user.directory_entry(None);
+    entry.name = app.secrets.redact(&entry.name);
+    Ok(entry)
+}
+
+async fn get_channel(app: &App, key: ChannelKey) -> Result<DiscordChannel> {
+    let reply: DiscordChannel = directory_get(request(
+        app,
+        Method::GET,
+        &format!("/channels/{}", key.channel),
+    ))
+    .await?;
+    if reply.guild_id.as_deref().and_then(|id| id.parse().ok()) != Some(key.guild)
+        || reply.id.parse().ok() != Some(key.channel)
     {
         return Err("The target channel is not in the saved Discord server");
     }
-    Ok(())
+    Ok(reply)
+}
+
+pub async fn verify_channel(app: &App, key: ChannelKey) -> Result<()> {
+    get_channel(app, key).await.map(|_| ())
+}
+
+pub async fn channel_label(app: &App, key: ChannelKey) -> Result<String> {
+    let channel = get_channel(app, key).await?;
+    if !matches!(channel.kind, Some(0 | 5)) {
+        return Err("Choose a Discord text or announcement channel.");
+    }
+    let name = channel
+        .name
+        .ok_or("Discord returned a channel without a name.")?;
+    Ok(format!("#{}", app.secrets.redact(&name)))
 }
 
 pub async fn post(app: &App, channel: u64, nonce: &str, content: &str) -> Result<()> {

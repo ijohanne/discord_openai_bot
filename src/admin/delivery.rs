@@ -9,6 +9,7 @@ use super::{Chrome, csrf, error, render};
 use crate::{
     channels::{ChannelKey, ManagedChannel},
     config::Result,
+    discord,
     schedules::{REPEATS, Recurrence, Schedule},
     workflow::App,
 };
@@ -120,19 +121,26 @@ pub(super) async fn channel_action(
         )
         .await;
     };
-    let label = form.label.trim();
+    let label = if form.action == "add_from_discord" {
+        match discord::channel_label(&app, key).await {
+            Ok(label) => label,
+            Err(reason) => return show(&app, Err(reason), None).await,
+        }
+    } else {
+        form.label.trim().to_owned()
+    };
     let replies = form.replies.as_deref() == Some("1");
     let result = match form.action.as_str() {
-        "add"
+        "add" | "add_from_discord"
             if label.chars().count() > 80
                 || label.chars().any(char::is_control)
-                || app.secrets.redact(label) != label =>
+                || app.secrets.redact(&label) != label =>
         {
             Err("Enter a channel label of up to 80 characters without credentials.")
         }
-        "add" => app
+        "add" | "add_from_discord" => app
             .db
-            .add_channel(&app.config, key, label, replies)
+            .add_channel(&app.config, key, &label, replies)
             .await
             .and_then(|saved| {
                 saved
