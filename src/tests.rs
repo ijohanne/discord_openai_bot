@@ -139,6 +139,195 @@ async fn serve(router: Router) -> String {
     url
 }
 
+fn response_cookie(response: &reqwest::Response, name: &str) -> String {
+    response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|header| header.to_str().unwrap())
+        .find(|cookie| cookie.starts_with(name) && cookie.as_bytes()[name.len()] == b'=')
+        .unwrap()
+        .into()
+}
+
+fn cookie_pair(cookie: &str) -> &str {
+    cookie.split_once(';').unwrap().0
+}
+
+async fn login_form(
+    client: &reqwest::Client,
+    admin_url: &str,
+    path: &str,
+    cookie_name: &str,
+) -> (String, String) {
+    let response = client
+        .get(format!("{admin_url}{path}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response_cookie(&response, cookie_name);
+    let html = response.text().await.unwrap();
+    let csrf = html
+        .split_once("name=\"csrf\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    (cookie, csrf.to_owned())
+}
+
+#[tokio::test]
+async fn dashboard_sign_in_expires_and_revokes_browser_sessions() {
+    let config = || Config {
+        admin_public_url: Some("https://dashboard.example.test".parse().unwrap()),
+        ..Config::default()
+    };
+    let app = App::new(
+        config(),
+        Secrets::fixture(&[("ADMIN_PASSWORD", "test-admin-password")]),
+        Db::fixture().await,
+        "form-token".into(),
+    )
+    .unwrap();
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let browser_get = |path| {
+        client
+            .get(format!("{admin_url}{path}"))
+            .header("accept", "text/html")
+    };
+    let response = browser_get("/?days=30")
+        .basic_auth("admin", Some("test-admin-password"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()["location"],
+        "/login?next=%2F%3Fdays%3D30"
+    );
+    assert!(!response.headers().contains_key("www-authenticate"));
+    let callback = browser_get("/mcp/oauth/callback?state=private&code=private")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::UNAUTHORIZED);
+    assert!(!callback.headers().contains_key("location"));
+
+    let (challenge, csrf) =
+        login_form(&client, &admin_url, "/login", "__Host-discord_ai_login").await;
+    assert!(challenge.contains("Path=/; Max-Age=600; HttpOnly; SameSite=Strict; Secure"));
+    let login = |cookie: &str, password: &str, next: &str| {
+        client
+            .post(format!("{admin_url}/login"))
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form_body(&[
+                ("csrf", &csrf),
+                ("password", password),
+                ("next", next),
+            ]))
+    };
+    for (cookie, password, message) in [
+        ("", "test-admin-password", "This sign-in form expired."),
+        (cookie_pair(&challenge), "wrong", "Incorrect password."),
+    ] {
+        let response = login(cookie, password, "/").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(!response.headers().contains_key("www-authenticate"));
+        assert!(response.text().await.unwrap().contains(message));
+    }
+
+    let signed_in = login(cookie_pair(&challenge), "test-admin-password", "/?days=30")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    assert_eq!(signed_in.headers()["location"], "/?days=30");
+    let cookie = response_cookie(&signed_in, "__Host-discord_ai_session");
+    assert!(cookie.contains("Path=/; Max-Age=604800; HttpOnly; SameSite=Lax; Secure"));
+    let pair = cookie_pair(&cookie);
+    let hash: String = sqlx::query_scalar("SELECT token_hash FROM admin_sessions")
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_ne!(hash, pair.split_once('=').unwrap().1);
+    let response = browser_get("/?days=30")
+        .header("cookie", pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.text().await.unwrap().contains("30 days"));
+
+    let rotated = App::new(
+        config(),
+        Secrets::fixture(&[("ADMIN_PASSWORD", "rotated-admin-password")]),
+        app.db.clone(),
+        "new-form-token".into(),
+    )
+    .unwrap();
+    let rotated_url = serve(admin::router(rotated)).await;
+    let rotated = client
+        .get(rotated_url)
+        .header("cookie", pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), StatusCode::UNAUTHORIZED);
+
+    let logout = |csrf: &str| {
+        client
+            .post(format!("{admin_url}/logout"))
+            .header("cookie", pair)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form_body(&[("csrf", csrf)]))
+    };
+    assert_eq!(
+        logout("forged").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let signed_out = logout("form-token").send().await.unwrap();
+    assert_eq!(signed_out.headers()["location"], "/login");
+    assert!(response_cookie(&signed_out, "__Host-discord_ai_session").contains("Max-Age=0"));
+    assert_eq!(
+        browser_get("/")
+            .header("cookie", pair)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let signed_in = login(
+        cookie_pair(&challenge),
+        "test-admin-password",
+        "//outside.example.test",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(signed_in.headers()["location"], "/");
+    let cookie = response_cookie(&signed_in, "__Host-discord_ai_session");
+    sqlx::query("UPDATE admin_sessions SET expires_at = 0")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let expired = browser_get("/")
+        .header("cookie", cookie_pair(&cookie))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), StatusCode::SEE_OTHER);
+}
+
 #[tokio::test]
 async fn discord_followups_get_the_delivered_exchange_only_in_the_same_conversation() {
     let fixture = Arc::new(Fixture::default());
@@ -2190,17 +2379,33 @@ async fn dashboard_oauth_registers_refreshes_and_preserves_read_only_selection()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    let (challenge, csrf) = login_form(&client, &admin_url, "/login", "discord_ai_login").await;
+    let signed_in = client
+        .post(format!("{admin_url}/login"))
+        .header("cookie", cookie_pair(&challenge))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form_body(&[
+            ("csrf", &csrf),
+            ("password", "synthetic-admin-credential"),
+            ("next", "/mcp"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in.headers()["location"], "/mcp");
+    let cookie = response_cookie(&signed_in, "discord_ai_session");
     let post = |fields: &[(&str, &str)]| {
         client
             .post(format!("{admin_url}/mcp"))
-            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("cookie", cookie_pair(&cookie))
             .header("content-type", "application/x-www-form-urlencoded")
             .body(form_body(fields))
     };
     let get = |path: &str| {
         client
             .get(format!("{admin_url}{path}"))
-            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("cookie", cookie_pair(&cookie))
+            .header("accept", "text/html")
     };
 
     let added = post(&[

@@ -18,7 +18,7 @@ chmod 600 .env
 cargo run --locked
 ```
 
-Open [the local dashboard](http://127.0.0.1:3030) and sign in as `admin` with `ADMIN_PASSWORD`. SQLite is the default. To run the packaged build from the dev shell, use `nix run .`. Use `nix flake check` to build the locked package and run its tests.
+Open [the local dashboard](http://127.0.0.1:3030) and sign in with `ADMIN_PASSWORD`. Browser sessions last seven days and survive service restarts. Sign out from the dashboard to end the current session. Existing command-line clients can send HTTP Basic credentials explicitly with the username `admin`. SQLite is the default. To run the packaged build from the dev shell, use `nix run .`. Use `nix flake check` to build the locked package and run its tests.
 
 ## Secrets
 

@@ -1,3 +1,8 @@
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS prompt_versions (
     id INTEGER PRIMARY KEY,
     body TEXT NOT NULL,

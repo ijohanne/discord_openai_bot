@@ -206,6 +206,48 @@ impl Db {
         tx.commit().await.db()
     }
 
+    pub async fn create_admin_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        let mut tx = self.transaction().await?;
+        query("DELETE FROM admin_sessions WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .db()?;
+        query("INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, $2)")
+            .bind(token_hash)
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await
+            .db()?;
+        tx.commit().await.db()
+    }
+
+    pub async fn has_admin_session(&self, token_hash: &str, now: i64) -> Result<bool> {
+        query_scalar::<_, String>(
+            "SELECT token_hash FROM admin_sessions WHERE token_hash = $1 AND expires_at > $2",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .db()
+        .map(|session| session.is_some())
+    }
+
+    pub async fn delete_admin_session(&self, token_hash: &str) -> Result<()> {
+        query("DELETE FROM admin_sessions WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .db()?;
+        Ok(())
+    }
+
     pub async fn recover_attempts(&self) -> Result<()> {
         query("UPDATE attempts SET status='failed', failure='Interrupted by service restart' WHERE status='running'")
             .execute(&self.pool).await.db()?;

@@ -19,9 +19,15 @@
         <a href="/groups" {% if chrome.page == "Discord groups" %}aria-current="page"{% endif %}>Discord groups</a>
         <a href="/prompts" {% if chrome.page == "System prompt" %}aria-current="page"{% endif %}>System prompt</a>
       </nav>
-      <div class="gateway">
-        <span>Discord gateway</span>
-        <strong class="status {{ chrome.gateway_class }}">{{ chrome.gateway }}</strong>
+      <div class="rail-account">
+        <div class="gateway">
+          <span>Discord gateway</span>
+          <strong class="status {{ chrome.gateway_class }}">{{ chrome.gateway }}</strong>
+        </div>
+        <form class="sign-out" action="/logout" method="post">
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <button type="submit">Sign out</button>
+        </form>
       </div>
     </aside>
     <main id="main">

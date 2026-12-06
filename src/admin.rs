@@ -29,12 +29,20 @@ mod delivery;
 mod directory;
 mod mcp_policy;
 mod scripts;
+mod session;
 
 const STYLESHEET: &str = include_str!("../templates/admin.css");
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(usage))
+        .route(
+            "/login",
+            get(session::page)
+                .post(session::login)
+                .layer(DefaultBodyLimit::max(8_192)),
+        )
+        .route("/logout", axum::routing::post(session::logout))
         .route("/mcp", get(mcp_page).post(mcp_action))
         .route("/mcp/policy.json", get(mcp_policy::export))
         .route(
@@ -114,12 +122,19 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let mut response = if authorized(request.headers(), app.secrets.get("ADMIN_PASSWORD")) {
-        let path = request.uri().path();
+    let path = request.uri().path();
+    let public = matches!(path, "/login" | "/style.css" | "/heading.woff2");
+    let basic = !session::is_browser(request.headers())
+        && authorized(request.headers(), app.secrets.get("ADMIN_PASSWORD"));
+    let mut response = if public || basic || session::authenticated(&app, request.headers()).await {
         let may_change_access = (request.method() == Method::POST
+            && !public
             && !matches!(
                 path,
-                "/schedules/preview" | "/reports/script/preview" | "/reports/script/generate"
+                "/logout"
+                    | "/schedules/preview"
+                    | "/reports/script/preview"
+                    | "/reports/script/generate"
             ))
             || path == "/mcp/oauth/callback";
         if may_change_access {
@@ -130,13 +145,14 @@ async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next)
             app.conversations.invalidate();
         }
         response
+    } else if request.method() == Method::GET
+        && session::wants_html(request.headers())
+        && path != "/mcp/oauth/callback"
+    {
+        session::redirect_to_login(request.uri())
     } else {
         (
             StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                r#"Basic realm="Discord AI Bot", charset="UTF-8""#,
-            )],
             "Administrator authentication required.",
         )
             .into_response()
@@ -179,7 +195,11 @@ fn authorized(headers: &HeaderMap, expected: &str) -> bool {
 }
 
 fn csrf(app: &App, candidate: &str) -> bool {
-    let expected = Sha256::digest(&app.csrf);
+    secret_eq(&app.csrf, candidate)
+}
+
+fn secret_eq(expected: &str, candidate: &str) -> bool {
+    let expected = Sha256::digest(expected);
     let provided = Sha256::digest(candidate);
     bool::from(expected.ct_eq(&provided))
 }
