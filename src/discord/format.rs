@@ -1,6 +1,7 @@
 use std::{borrow::Cow, fmt::Write, ops::Range};
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use url::Url;
 
 struct Table<'a> {
     range: Range<usize>,
@@ -9,8 +10,16 @@ struct Table<'a> {
     overflow: bool,
 }
 
-/// Keep Discord-compatible markup intact and replace Markdown tables in place.
+/// Translate common Markdown that Discord displays as plain syntax.
 pub fn render_markdown(source: &str) -> Cow<'_, str> {
+    let tables = render_tables(source);
+    match render_chat_markup(&tables) {
+        Cow::Borrowed(_) => tables,
+        Cow::Owned(rendered) => Cow::Owned(rendered),
+    }
+}
+
+fn render_tables(source: &str) -> Cow<'_, str> {
     let mut rendered = String::new();
     let mut copied = 0;
     let mut table: Option<Table<'_>> = None;
@@ -85,6 +94,103 @@ pub fn render_markdown(source: &str) -> Cow<'_, str> {
         rendered.push_str(&source[copied..]);
         Cow::Owned(rendered)
     }
+}
+
+fn render_chat_markup(source: &str) -> Cow<'_, str> {
+    let mut rendered = String::new();
+    let mut copied = 0;
+    let mut image: Option<(Range<usize>, Url, String)> = None;
+    let mut setext_underline = None;
+    let mut replace = |range: Range<usize>, value: &str| {
+        rendered.push_str(&source[copied..range.start]);
+        rendered.push_str(value);
+        copied = range.end;
+    };
+
+    for (event, range) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let raw = &source[range.clone()];
+                let hashes = raw.bytes().take_while(|byte| *byte == b'#').count();
+                if hashes > 3 {
+                    replace(range.start..range.start + hashes, "###");
+                } else if hashes == 0
+                    && let Some((title, _)) = raw.trim_end_matches(['\r', '\n']).rsplit_once('\n')
+                    && !title.contains('\n')
+                {
+                    replace(
+                        range.start..range.start,
+                        if level == HeadingLevel::H1 {
+                            "# "
+                        } else {
+                            "## "
+                        },
+                    );
+                    setext_underline = Some(range.start + title.len() + 1..range.end);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(underline) = setext_underline.take() {
+                    replace(underline, "");
+                }
+            }
+            Event::Rule => {
+                let has_blank_line = source[..range.start].ends_with("\n\n")
+                    || source[range.end..].starts_with('\n');
+                replace(range, if has_blank_line { "" } else { "\n" });
+            }
+            Event::Start(Tag::Image { dest_url, .. }) if image.is_none() => {
+                if let Ok(url) = Url::parse(&dest_url)
+                    && matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                {
+                    image = Some((range, url, String::new()));
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, label)) = &mut image {
+                    label.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, _, label)) = &mut image {
+                    label.push(' ');
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                if image.as_ref().is_some_and(|(span, _, _)| *span == range)
+                    && let Some((span, url, label)) = image.take()
+                {
+                    let label = if label.trim().is_empty() {
+                        "Open image".to_owned()
+                    } else {
+                        escape_link_label(label.trim())
+                    };
+                    let url = url.as_str().replace('(', "%28").replace(')', "%29");
+                    replace(span, &format!("[{label}]({url})"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if rendered.is_empty() && copied == 0 {
+        Cow::Borrowed(source)
+    } else {
+        rendered.push_str(&source[copied..]);
+        Cow::Owned(rendered)
+    }
+}
+
+fn escape_link_label(label: &str) -> String {
+    let mut escaped = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if matches!(ch, '\\' | '[' | ']' | '*' | '_' | '~' | '|' | '`') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 impl Table<'_> {
@@ -193,6 +299,15 @@ mod tests {
         let input = "## Heading\n\n**Bold** [link](https://example.com) <t:0:R>\n\n```markdown\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```\n\n- A list";
         assert!(matches!(render_markdown(input), Cow::Borrowed(_)));
         assert_eq!(render_markdown(input), input);
+    }
+
+    #[test]
+    fn normalizes_common_markdown_to_discord_headings_spacing_and_links() {
+        let input = "Report\n======\n\n##### Period details\n\nA finding.\n\n---\n\n![Points [chart]](https://example.com/chart(1).png)\n\n[Existing link](https://example.com)\n\n```markdown\n##### Example\n---\n![Example](https://example.com)\n```";
+        assert_eq!(
+            render_markdown(input),
+            "# Report\n\n### Period details\n\nA finding.\n\n\n[Points \\[chart\\]](https://example.com/chart%281%29.png)\n\n[Existing link](https://example.com)\n\n```markdown\n##### Example\n---\n![Example](https://example.com)\n```"
+        );
     }
 
     #[test]
