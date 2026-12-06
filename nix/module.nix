@@ -130,6 +130,9 @@ in {
         forceSSL = proxyTls;
         locations."/" = defaultProxyLocation;
         locations."= /mcp/policy" = proxyLocation "4m";
+        locations."= /reports/script" = proxyLocation "108k";
+        locations."= /reports/script/preview" = proxyLocation "108k";
+        locations."= /reports/script/generate" = proxyLocation "120k";
         locations."= /mcp/oauth/callback" = defaultProxyLocation // {
           extraConfig = defaultProxyLocation.extraConfig + ''
             # The callback query contains a short-lived authorization code.
