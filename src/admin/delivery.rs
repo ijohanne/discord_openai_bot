@@ -7,10 +7,11 @@ use serde::Deserialize;
 
 use super::{Chrome, csrf, error, render};
 use crate::{
+    access::Requester,
     channels::{ChannelKey, ManagedChannel},
     config::Result,
     discord,
-    schedules::{REPEATS, Recurrence, Schedule},
+    schedules::{REPEATS, Recurrence, Schedule, verify_target},
     workflow::App,
 };
 
@@ -61,6 +62,7 @@ struct ScheduleEditor {
     prompt: String,
     enabled: bool,
     open: bool,
+    preview: Option<Result<Vec<String>>>,
 }
 
 struct ScheduleView {
@@ -97,6 +99,11 @@ pub(super) struct ScheduleForm {
     hours: Option<String>,
     prompt: Option<String>,
     enabled: Option<String>,
+}
+
+struct ScheduleSubmission<'a> {
+    form: &'a ScheduleForm,
+    preview: Option<Result<Vec<String>>>,
 }
 
 pub(super) async fn page(State(app): State<Arc<App>>) -> Response {
@@ -193,31 +200,88 @@ pub(super) async fn schedule_action(
             }),
         _ => return error(StatusCode::BAD_REQUEST, "Unknown schedule action."),
     };
-    let draft = (result.is_err() && form.action == "save").then_some(&form);
+    let draft = (result.is_err() && form.action == "save").then_some(ScheduleSubmission {
+        form: &form,
+        preview: None,
+    });
     show(&app, result.map(Some), draft).await
+}
+
+pub(super) async fn schedule_preview(
+    State(app): State<Arc<App>>,
+    Form(form): Form<ScheduleForm>,
+) -> Response {
+    if !csrf(&app, &form.csrf) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "The form expired. Reload the page and try again.",
+        );
+    }
+    let preview = preview_schedule(&app, &form).await;
+    show(
+        &app,
+        Ok(None),
+        Some(ScheduleSubmission {
+            form: &form,
+            preview: Some(preview),
+        }),
+    )
+    .await
+}
+
+async fn preview_schedule(app: &App, form: &ScheduleForm) -> Result<Vec<String>> {
+    let prompt = form.prompt(app)?;
+    let target = form.target()?;
+    verify_target(app, target).await?;
+    let _permit = app
+        .slots
+        .try_acquire()
+        .map_err(|_| "The bot is busy. Try again shortly.")?;
+    let attempt = app.db.begin_schedule_preview().await?;
+    let answer = app
+        .answer(&attempt, prompt, Requester::Scheduled(target))
+        .await;
+    discord::finish(app, attempt.id, answer.as_ref().err().copied()).await;
+    let answer = answer?;
+    let rendered = discord::render_markdown(&answer);
+    Ok(
+        discord::message_parts(&rendered, app.config.limits.max_reply_chars)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+impl ScheduleForm {
+    fn prompt(&self, app: &App) -> Result<&str> {
+        let prompt = self.prompt.as_deref().unwrap_or("").trim();
+        if prompt.is_empty() || prompt.chars().count() > 3_000 {
+            return Err("Enter a prompt of up to 3,000 characters.");
+        }
+        if app.secrets.redact(prompt) != prompt {
+            return Err("Remove credential values from the schedule.");
+        }
+        Ok(prompt)
+    }
+
+    fn target(&self) -> Result<ChannelKey> {
+        self.target
+            .as_deref()
+            .and_then(|value| value.split_once(':'))
+            .and_then(|(guild, channel)| ChannelKey::from_ids(guild, channel))
+            .ok_or("Select a saved target channel.")
+    }
 }
 
 async fn save(app: &App, form: &ScheduleForm) -> Result<&'static str> {
     let name = form.name.as_deref().unwrap_or("").trim();
-    let prompt = form.prompt.as_deref().unwrap_or("").trim();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
         return Err("Enter a schedule name of up to 80 characters.");
     }
-    if prompt.is_empty() || prompt.chars().count() > 3_000 {
-        return Err("Enter a prompt of up to 3,000 characters.");
-    }
-    if [name, prompt]
-        .into_iter()
-        .any(|text| app.secrets.redact(text) != text)
-    {
+    let prompt = form.prompt(app)?;
+    if app.secrets.redact(name) != name {
         return Err("Remove credential values from the schedule.");
     }
-    let target = form
-        .target
-        .as_deref()
-        .and_then(|value| value.split_once(':'))
-        .and_then(|(guild, channel)| ChannelKey::from_ids(guild, channel))
-        .ok_or("Select a saved target channel.")?;
+    let target = form.target()?;
     let recurrence = match form.weekdays {
         Some(0) => {
             let hours = form
@@ -253,8 +317,9 @@ async fn save(app: &App, form: &ScheduleForm) -> Result<&'static str> {
 }
 
 impl ScheduleEditor {
-    fn with_draft(mut self, app: &App, draft: Option<&ScheduleForm>) -> Self {
-        if let Some(draft) = draft.filter(|form| form.id == self.id) {
+    fn with_draft(mut self, app: &App, submission: Option<&ScheduleSubmission<'_>>) -> Self {
+        if let Some(submission) = submission.filter(|draft| draft.form.id == self.id) {
+            let draft = submission.form;
             self.name = app.secrets.redact(draft.name.as_deref().unwrap_or(""));
             self.prompt = app.secrets.redact(draft.prompt.as_deref().unwrap_or(""));
             self.target = app.secrets.redact(draft.target.as_deref().unwrap_or(""));
@@ -263,6 +328,10 @@ impl ScheduleEditor {
             self.weekdays = draft.weekdays.unwrap_or(127);
             self.enabled = draft.enabled.as_deref() == Some("1");
             self.open = true;
+            if let Some(preview) = &submission.preview {
+                self.preview = Some(preview.clone());
+                self.revision = draft.revision;
+            }
         }
         self
     }
@@ -271,7 +340,7 @@ impl ScheduleEditor {
 async fn show(
     app: &App,
     feedback: Result<Option<&'static str>>,
-    draft: Option<&ScheduleForm>,
+    draft: Option<ScheduleSubmission<'_>>,
 ) -> Response {
     let channels: Vec<ChannelView> = match app.db.managed_channels(&app.config).await {
         Ok(rows) => rows.into_iter().map(ChannelView::from).collect(),
@@ -338,8 +407,9 @@ async fn show(
                         prompt: app.secrets.redact(&schedule.prompt),
                         enabled: schedule.next_at.is_some(),
                         open: false,
+                        preview: None,
                     }
-                    .with_draft(app, draft),
+                    .with_draft(app, draft.as_ref()),
                     name,
                     target_name,
                     last,
@@ -370,7 +440,8 @@ async fn show(
             prompt: String::new(),
             enabled: true,
             open: false,
+            preview: None,
         }
-        .with_draft(app, draft),
+        .with_draft(app, draft.as_ref()),
     })
 }

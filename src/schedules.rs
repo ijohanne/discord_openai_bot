@@ -284,12 +284,16 @@ pub async fn execute_next(app: &App, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-async fn deliver(app: &App, run: &ScheduleRun) -> Result<()> {
-    let schedule = &run.schedule;
-    if !app.db.channel_exists(&app.config, schedule.target).await? {
+pub async fn verify_target(app: &App, target: ChannelKey) -> Result<()> {
+    if !app.db.channel_exists(&app.config, target).await? {
         return Err("The scheduled target channel was removed");
     }
-    discord::verify_channel(app, schedule.target).await?;
+    discord::verify_channel(app, target).await
+}
+
+async fn deliver(app: &App, run: &ScheduleRun) -> Result<()> {
+    let schedule = &run.schedule;
+    verify_target(app, schedule.target).await?;
     if !app.db.schedule_is_current(schedule).await? {
         return Err("The schedule was paused or changed");
     }

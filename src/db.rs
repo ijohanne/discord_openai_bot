@@ -220,16 +220,17 @@ impl Db {
         else {
             return Ok(None);
         };
-        let prompt = prompt_row(&row)?;
-        let id = query_scalar(
-            "INSERT INTO attempts (kind,prompt_version) VALUES ('Prompt test',$1) RETURNING id",
-        )
-        .bind(prompt.id)
-        .fetch_one(&mut *tx)
-        .await
-        .db()?;
+        let attempt = record_preview(&mut tx, prompt_row(&row)?).await?;
         tx.commit().await.db()?;
-        Ok(Some(Attempt { id, prompt }))
+        Ok(Some(attempt))
+    }
+
+    pub async fn begin_schedule_preview(&self) -> Result<Attempt> {
+        let mut tx = self.transaction().await?;
+        let prompt = active_prompt(&mut tx).await?;
+        let attempt = record_preview(&mut tx, prompt).await?;
+        tx.commit().await.db()?;
+        Ok(attempt)
     }
 
     pub async fn record_call(&self, attempt: i64, usage: &Usage<'_>) -> Result<()> {
@@ -563,6 +564,17 @@ impl Db {
             .await
             .unwrap()
     }
+}
+
+async fn record_preview(tx: &mut Transaction<'_, Any>, prompt: Prompt) -> Result<Attempt> {
+    let id = query_scalar(
+        "INSERT INTO attempts (kind,prompt_version) VALUES ('Prompt test',$1) RETURNING id",
+    )
+    .bind(prompt.id)
+    .fetch_one(&mut **tx)
+    .await
+    .db()?;
+    Ok(Attempt { id, prompt })
 }
 
 pub(crate) fn sqlite_url(path: &Path, mode: &str) -> Result<String> {

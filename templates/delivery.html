@@ -35,6 +35,32 @@
   <textarea id="schedule-prompt-{{ editor.id }}" name="prompt" rows="4" maxlength="3000" required>{{ editor.prompt }}</textarea>
   <label class="check"><input type="checkbox" name="enabled" value="1" {% if editor.enabled %}checked{% endif %}> Run on schedule</label>
 {% endmacro %}
+{% macro schedule_actions(editor, save_label) %}
+  <div class="schedule-actions">
+    <button {% if editor.id == 0 %}class="primary"{% endif %} name="action" value="save">{{ save_label }}</button>
+    <button name="action" value="preview" formaction="/schedules/preview#schedule-preview-{{ editor.id }}" formnovalidate data-pending="Generating preview…">Preview</button>
+  </div>
+  <span class="sr-only" role="status"></span>
+{% endmacro %}
+{% macro schedule_preview(editor) %}
+  {% if let Some(result) = editor.preview %}
+  <section class="preview schedule-preview" id="schedule-preview-{{ editor.id }}" aria-labelledby="schedule-preview-heading-{{ editor.id }}" tabindex="-1">
+    <h3 id="schedule-preview-heading-{{ editor.id }}">Preview</h3>
+    {% match result %}
+    {% when Ok with (messages) %}
+      <p class="schedule-preview-meta">Dashboard only{% for channel in channels %}{% if channel.id == editor.target %} · {{ channel.name }}{% endif %}{% endfor %}</p>
+      {% if messages.is_empty() %}
+      <p>No message text was generated.</p>
+      {% endif %}
+      {% for message in messages %}
+      <div class="schedule-preview-message">{{ message }}</div>
+      {% endfor %}
+    {% when Err with (reason) %}
+      <p class="warn-text" role="alert">{{ reason }}</p>
+    {% endmatch %}
+  </section>
+  {% endif %}
+{% endmacro %}
 {% block content %}
 <header class="page-head">
   <h1>Channels &amp; updates</h1>
@@ -115,8 +141,9 @@
         </summary>
         <form class="form-section group-edit" method="post" action="/schedules">
           {% call schedule_fields(schedule.editor) %}
-          <button name="action" value="save">Save schedule</button>
+          {% call schedule_actions(schedule.editor, "Save schedule") %}
         </form>
+        {% call schedule_preview(schedule.editor) %}
         <details class="remove group-remove">
           <summary>Remove schedule</summary>
           <form method="post" action="/schedules">
@@ -137,8 +164,9 @@
       <summary>Create an update</summary>
       <form class="form-section group-edit" method="post" action="/schedules">
         {% call schedule_fields(new_schedule) %}
-        <button class="primary" name="action" value="save">Create schedule</button>
+        {% call schedule_actions(new_schedule, "Create schedule") %}
       </form>
+      {% call schedule_preview(new_schedule) %}
     </details>
     {% endif %}
   </section>

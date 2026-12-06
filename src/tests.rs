@@ -810,7 +810,7 @@ async fn dashboard_discovers_discord_choices_and_saves_the_verified_channel() {
 }
 
 #[tokio::test]
-async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
+async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     let fixture = Arc::new(Fixture::default());
     let deliveries = Arc::new(Mutex::new(Vec::new()));
     let posts = Arc::clone(&deliveries);
@@ -820,11 +820,20 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
             .route("/responses", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer synthetic-openai-credential");
                 assert!(body["instructions"].as_str().unwrap().contains("scheduled channel update with no Discord identity"));
-                assert_eq!(body["input"][0], json!({"role":"user","content":"Write a league update."}));
+                let input = body["input"][0]["content"].as_str().unwrap();
+                assert!(matches!(input, "Write a league update." | "Preview an edited update."));
                 assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                 assert_eq!(body["tools"][0]["name"], "lookup_1");
-                Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":100,"output_tokens":30},
-                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"League news @everyone"}]}]}))
+                if body["input"].as_array().unwrap().len() == 1 {
+                    return Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":100,"output_tokens":30},
+                        "output":[{"type":"function_call","name":"lookup_1","call_id":"lookup","arguments":"{\"name\":\"Ada\"}"}]}));
+                }
+                assert_eq!(body["input"][2]["call_id"], "lookup");
+                assert_eq!(body["input"][2]["output"], "{\"status\":\"active-mock-result\"}");
+                let title = if input == "Preview an edited update." { "Edited league news" } else { "League news @everyone" };
+                let text = format!("| Update | Result |\n| --- | --- |\n| {title} | Ada is active |");
+                Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":150,"output_tokens":10},
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}))
             }))
             .route("/channels/2", get(|headers: HeaderMap| async move {
                 assert_eq!(headers["authorization"], "Bot synthetic-discord-credential");
@@ -841,6 +850,7 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
         url = "{fixtures_url}/mcp"
         credential = "MCP_LOOKUP"
         [mcp.test.tools.lookup]
+        result_fields = {{ status = "/status" }}
         [mcp.test.tools.edit]
     "#
     ))
@@ -849,6 +859,7 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
         ("OPENAI_API_KEY", "synthetic-openai-credential"),
         ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
         ("MCP_LOOKUP", "synthetic-mcp-credential"),
+        ("ADMIN_PASSWORD", "synthetic-admin-credential"),
     ]);
     let app = App::with_test_discord(
         App::with_test_responses(
@@ -895,6 +906,31 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
         )
         .await
         .unwrap();
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::new();
+    let preview = |body: String| {
+        client
+            .post(format!("{admin_url}/schedules/preview"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+    };
+    let invalid_target = preview(
+        "csrf=form-token&action=preview&id=0&revision=0&target=1%3A99&prompt=Write+a+league+update.".into(),
+    )
+    .send().await.unwrap().text().await.unwrap();
+    assert!(invalid_target.contains("The scheduled target channel was removed"));
+    let new_preview = preview(
+        "csrf=form-token&action=preview&id=0&revision=0&target=1%3A2&name=Draft+update&weekdays=0&hours=4&enabled=1&prompt=Write+a+league+update.".into(),
+    )
+    .send().await.unwrap().text().await.unwrap();
+    assert!(new_preview.contains("id=\"schedule-preview-0\""));
+    assert!(new_preview.contains("Dashboard only · updates"));
+    assert!(new_preview.contains("Update: **League news @everyone** · Result: Ada is active"));
+    assert!(new_preview.contains("value=\"Draft update\""));
+    assert!(app.db.schedules().await.unwrap().is_empty());
+    assert!(deliveries.lock().unwrap().is_empty());
+
     let now = DateTime::parse_from_rfc3339("2026-12-07T09:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -907,9 +943,29 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
         target,
         prompt: "Write a league update.".into(),
         recurrence,
-        next_at: Some(now.timestamp()),
+        next_at: None,
     };
     assert!(app.db.save_schedule(&app.config, &schedule).await.unwrap());
+    let (paused, outcome) = app.db.schedules().await.unwrap().pop().unwrap();
+    assert!(outcome.is_none());
+    let edited_preview = preview(format!(
+        "csrf=form-token&action=preview&id={}&revision={}&target=1%3A2&name=Edited+draft&enabled=1&prompt=Preview+an+edited+update.",
+        paused.id, paused.revision
+    )).send().await.unwrap().text().await.unwrap();
+    assert!(edited_preview.contains(&format!("id=\"schedule-preview-{}\"", paused.id)));
+    assert!(edited_preview.contains("Update: **Edited league news** · Result: Ada is active"));
+    assert!(edited_preview.contains("value=\"Edited draft\""));
+    let (saved, last_run) = app.db.schedules().await.unwrap().pop().unwrap();
+    assert_eq!(saved.name, paused.name);
+    assert_eq!(saved.prompt, paused.prompt);
+    assert_eq!(saved.revision, paused.revision);
+    assert_eq!(saved.next_at, None);
+    assert!(last_run.is_none());
+    assert!(deliveries.lock().unwrap().is_empty());
+    let mut enabled = saved;
+    enabled.next_at = Some(now.timestamp());
+    assert!(app.db.save_schedule(&app.config, &enabled).await.unwrap());
+
     schedule.name = "Older run".into();
     schedule.next_at = Some(now.timestamp() - 601);
     assert!(app.db.save_schedule(&app.config, &schedule).await.unwrap());
@@ -920,7 +976,10 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
     {
         let records = deliveries.lock().unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["content"], "League news @everyone");
+        assert_eq!(
+            records[0]["content"],
+            "Update: **League news @everyone** · Result: Ada is active"
+        );
         assert_eq!(records[0]["allowed_mentions"]["parse"], json!([]));
         assert_eq!(records[0]["enforce_nonce"], true);
     }
@@ -929,7 +988,8 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
     assert_eq!(stats.recent[0].kind, "Scheduled update");
     assert_eq!(stats.recent[0].status, "completed");
     assert_eq!(stats.recent[0].prompt_version, 1);
-    assert_eq!((stats.models[0].input, stats.models[0].output), (100, 30));
+    assert_eq!(stats.previews, 2);
+    assert_eq!((stats.models[0].input, stats.models[0].output), (750, 120));
     let schedules = app.db.schedules().await.unwrap();
     assert!(
         schedules
@@ -938,6 +998,9 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
     );
     assert!(schedules[0].1.is_none());
     assert_eq!(schedules[1].1.as_ref().unwrap().status, "completed");
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|call| call["name"] == "lookup"));
 }
 
 #[tokio::test]

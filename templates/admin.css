@@ -205,6 +205,7 @@ button[aria-disabled="true"] { cursor: progress; }
 .delivery-fields:has(option[value="0"]:checked) .schedule-at-time { display: none; }
 .delivery-add > summary { font-weight: 650; }
 .delivery-state { margin-top: .35rem; overflow-wrap: anywhere; }
+.schedule-actions { display: flex; flex-wrap: wrap; gap: .55rem; }
 @media (min-width: 62.01rem) {
   .prompt-layout.delivery-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
 }
@@ -246,6 +247,9 @@ button[aria-disabled="true"] { cursor: progress; }
 .version-actions { display: grid; justify-items: start; gap: .55rem; }
 .preview { margin: 0 1.15rem 1.15rem; padding: .85rem; border: 1px solid var(--line); border-radius: 6px; }
 .preview div { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .4rem; }
+.preview.schedule-preview { margin: .85rem 0 0; }
+.schedule-preview-meta { color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; margin: .25rem 0 .65rem; }
+.schedule-preview-message + .schedule-preview-message { border-top: 1px solid var(--line); padding-top: .8rem; margin-top: .8rem; }
 
 @media (max-width: 62rem) {
   .shell { grid-template-columns: 11.6rem minmax(0, 1fr); }

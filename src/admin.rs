@@ -55,6 +55,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(delivery::page).post(delivery::channel_action),
         )
         .route("/schedules", axum::routing::post(delivery::schedule_action))
+        .route(
+            "/schedules/preview",
+            axum::routing::post(delivery::schedule_preview),
+        )
         .route("/prompts", get(prompts_page).post(prompt_action))
         .route(
             "/style.css",
@@ -95,8 +99,9 @@ pub fn router(app: Arc<App>) -> Router {
 
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut response = if authorized(request.headers(), app.secrets.get("ADMIN_PASSWORD")) {
-        let may_change_access =
-            request.method() == Method::POST || request.uri().path() == "/mcp/oauth/callback";
+        let path = request.uri().path();
+        let may_change_access = (request.method() == Method::POST && path != "/schedules/preview")
+            || path == "/mcp/oauth/callback";
         if may_change_access {
             app.conversations.invalidate();
         }

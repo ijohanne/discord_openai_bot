@@ -464,7 +464,7 @@ pub async fn post<'a>(
     Ok(rendered)
 }
 
-fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
+pub(crate) fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         text = text.trim_start();
         if text.is_empty() {
