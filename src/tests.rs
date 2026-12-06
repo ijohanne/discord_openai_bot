@@ -125,7 +125,7 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
-async fn large_tool_catalog_does_not_raise_the_tool_result_limit() {
+async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
     let app = App::new(
         Config::default(),
         Secrets::fixture(&[]),
@@ -143,11 +143,18 @@ async fn large_tool_catalog_does_not_raise_the_tool_result_limit() {
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
                 "tools/list" => json!({"tools": [{
                     "name": "lookup",
-                    "inputSchema": {"type": "object"},
+                    "inputSchema": {"type": "object", "properties": {"over_limit": {"type": "boolean"}}},
                     "outputSchema": {"type": "object", "description": "x".repeat(750_000)},
                     "annotations": {"readOnlyHint": true}
                 }]}),
-                "tools/call" => json!({"structuredContent": {"text": "x".repeat(300_000)}}),
+                "tools/call" => {
+                    let size = if request["params"]["arguments"]["over_limit"] == true {
+                        4 * 1024 * 1024
+                    } else {
+                        3 * 1024 * 1024
+                    };
+                    json!({"structuredContent": {"text": "x".repeat(size)}})
+                }
                 method => panic!("Unexpected MCP method {method}"),
             };
             Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
@@ -164,12 +171,26 @@ async fn large_tool_catalog_does_not_raise_the_tool_result_limit() {
     .unwrap();
     assert_eq!(catalog.tools.len(), 1);
     assert!(catalog.tools[0].read_only);
+    let result = catalog
+        .call(
+            "lookup",
+            &Default::default(),
+            Default::default(),
+            &app.secrets,
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 1000);
+    assert!(result.ends_with("[truncated]"));
     assert_eq!(
         catalog
             .call(
                 "lookup",
                 &Default::default(),
-                Default::default(),
+                [("over_limit".to_owned(), true.into())]
+                    .into_iter()
+                    .collect(),
                 &app.secrets,
                 1000,
             )

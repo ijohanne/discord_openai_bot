@@ -8,8 +8,8 @@ use url::Url;
 
 use crate::config::{Endpoint, Result, Secrets, ToolPolicy, redact_json};
 
-const MAX_WIRE_BYTES: usize = 262_144;
-const MAX_CATALOG_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONTROL_WIRE_BYTES: usize = 256 * 1024;
+const MAX_TOOL_WIRE_BYTES: usize = 4 * 1024 * 1024;
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 pub struct Catalog {
@@ -81,7 +81,7 @@ impl Session {
             }))
             .await?;
         session.session_id = response.headers().get("mcp-session-id").cloned();
-        let init = rpc_result(read_rpc(response, 0, MAX_WIRE_BYTES).await?)?;
+        let init = rpc_result(read_rpc(response, 0, MAX_CONTROL_WIRE_BYTES).await?)?;
         let version = init["protocolVersion"]
             .as_str()
             .ok_or("Missing MCP protocol version")?;
@@ -148,10 +148,10 @@ impl Session {
                 "jsonrpc": "2.0", "id": id, "method": method, "params": params
             }))
             .await?;
-        let limit = if method == "tools/list" {
-            MAX_CATALOG_PAGE_BYTES
+        let limit = if matches!(method, "tools/list" | "tools/call") {
+            MAX_TOOL_WIRE_BYTES
         } else {
-            MAX_WIRE_BYTES
+            MAX_CONTROL_WIRE_BYTES
         };
         rpc_result(read_rpc(response, id, limit).await?)
     }
