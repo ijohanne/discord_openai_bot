@@ -378,6 +378,7 @@ async fn read_rpc(mut response: Response, id: u64, max_bytes: usize) -> Result<V
     let mut buffer = Vec::new();
     let mut event = Vec::new();
     let mut consumed = 0;
+    let mut scanned = 0;
     while let Some(chunk) = response
         .chunk()
         .await
@@ -395,6 +396,7 @@ async fn read_rpc(mut response: Response, id: u64, max_bytes: usize) -> Result<V
         for (index, _) in buffer
             .iter()
             .enumerate()
+            .skip(scanned)
             .filter(|(_, byte)| **byte == b'\n')
         {
             let line = &buffer[start..index];
@@ -417,6 +419,7 @@ async fn read_rpc(mut response: Response, id: u64, max_bytes: usize) -> Result<V
             }
         }
         buffer.drain(..start);
+        scanned = buffer.len();
     }
     if sse {
         return Err("MCP stream ended without a response");

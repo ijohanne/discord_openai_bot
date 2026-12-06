@@ -136,7 +136,8 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
     let url = serve(Router::new().route(
         "/mcp",
         post(|Json(request): Json<Value>| async move {
-            let result = match request["method"].as_str().unwrap() {
+            let method = request["method"].as_str().unwrap();
+            let result = match method {
                 "initialize" => {
                     json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}})
                 }
@@ -157,7 +158,16 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
                 }
                 method => panic!("Unexpected MCP method {method}"),
             };
-            Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
+            let envelope = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+            if method == "tools/call" {
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {envelope}\n\n"),
+                )
+                    .into_response()
+            } else {
+                Json(envelope).into_response()
+            }
         }),
     ))
     .await;
