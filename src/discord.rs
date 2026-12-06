@@ -24,10 +24,12 @@ use crate::{
     db::Attempt,
     db::Db,
     schedules::{no_post_reason, normalize_report_alias},
-    workflow::{Answer, App, MODEL_OUTPUT_LIMIT},
+    workflow::{Answer, App, MODEL_OUTPUT_LIMIT, MODEL_TRANSPORT_LIMIT, REPLY_TIMED_OUT},
 };
 
 const CONTEXT_CHANGED: &str = "Conversation access changed while processing";
+const TYPING_DELAY: Duration = Duration::from_secs(1);
+const TYPING_REFRESH: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 pub struct Gateway(AtomicU8);
@@ -165,12 +167,13 @@ pub(crate) async fn process(
     input: String,
     requester: Requester,
 ) {
-    let answer = if input.is_empty() {
-        Ok(Answer {
-            text: "What would you like to ask?".to_owned(),
-            pending_turn: None,
-        })
-    } else {
+    let answer = async {
+        if input.is_empty() {
+            return Ok(Answer {
+                text: "What would you like to ask?".to_owned(),
+                pending_turn: None,
+            });
+        }
         match report_reply(app, &attempt, &input, requester).await {
             Ok(Some(text)) => Ok(Answer {
                 text,
@@ -188,29 +191,13 @@ pub(crate) async fn process(
             Err(reason) => Err(reason),
         }
     };
-    if requester.direct()
-        && !app
-            .db
-            .membership(requester)
-            .await
-            .is_ok_and(|membership| membership.can_dm)
-    {
-        finish(app, attempt.id, Some("Direct message access was revoked")).await;
-        return;
-    }
-    if let Some(guild) = guild
-        && !app
-            .db
-            .replies_enabled(&app.config, ChannelKey { guild, channel })
-            .await
-            .unwrap_or(false)
-    {
-        finish(
-            app,
-            attempt.id,
-            Some("Replies were disabled for this channel"),
-        )
-        .await;
+    tokio::pin!(answer);
+    let answer = tokio::select! {
+        answer = &mut answer => answer,
+        () = show_typing(app, guild, channel, requester) => answer.await,
+    };
+    if let Err(reason) = reply_access(app, guild, channel, requester).await {
+        finish(app, attempt.id, Some(reason)).await;
         return;
     }
     let nonce = message.to_string();
@@ -238,10 +225,57 @@ pub(crate) async fn process(
                 MODEL_OUTPUT_LIMIT => {
                     "I ran out of room for that answer. Try asking for a shorter answer."
                 }
+                MODEL_TRANSPORT_LIMIT => {
+                    "The AI returned more data than I could read. Try narrowing the report or question."
+                }
+                REPLY_TIMED_OUT => {
+                    "I ran out of time while working on that. Try a smaller report or a narrower question."
+                }
                 CONTEXT_CHANGED => "My access changed while I was answering. Please ask again.",
                 _ => "I couldn’t complete that request. Please try again.",
             };
             let _ = post(app, channel, &nonce, message).await;
+        }
+    }
+}
+
+async fn reply_access(
+    app: &App,
+    guild: Option<u64>,
+    channel: u64,
+    requester: Requester,
+) -> Result<()> {
+    if requester.direct() && !app.db.membership(requester).await?.can_dm {
+        return Err("Direct message access was revoked");
+    }
+    if let Some(guild) = guild
+        && !app
+            .db
+            .replies_enabled(&app.config, ChannelKey { guild, channel })
+            .await?
+    {
+        return Err("Replies were disabled for this channel");
+    }
+    Ok(())
+}
+
+async fn show_typing(app: &App, guild: Option<u64>, channel: u64, requester: Requester) {
+    let path = format!("/channels/{channel}/typing");
+    let mut timer =
+        tokio::time::interval_at(tokio::time::Instant::now() + TYPING_DELAY, TYPING_REFRESH);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        timer.tick().await;
+        if reply_access(app, guild, channel, requester).await.is_err() {
+            return;
+        }
+        let response = request(app, Method::POST, &path)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
+        // Typing is best effort. A rejected request should not keep hitting Discord.
+        if !response.is_ok_and(|response| response.status().is_success()) {
+            return;
         }
     }
 }

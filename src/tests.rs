@@ -1,4 +1,10 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -17,7 +23,7 @@ use crate::{
     config::{Config, Secrets},
     db::Db,
     schedules::{Recurrence, Schedule, execute_next},
-    workflow::{App, MODEL_OUTPUT_LIMIT},
+    workflow::{App, MODEL_OUTPUT_LIMIT, MODEL_TRANSPORT_LIMIT},
 };
 
 #[derive(Default)]
@@ -281,6 +287,137 @@ async fn records_usage_when_openai_runs_out_of_output_tokens() {
     let stats = app.db.overview(7).await.unwrap();
     assert_eq!(stats.recent[0].failure.as_deref(), Some(MODEL_OUTPUT_LIMIT));
     assert_eq!((stats.models[0].input, stats.models[0].output), (120, 1024));
+}
+
+#[tokio::test]
+async fn report_dm_refreshes_typing_and_delivers_large_openai_responses() {
+    let pulses = Arc::new(AtomicUsize::new(0));
+    let model_ready = Arc::new(tokio::sync::Notify::new());
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let url = serve(
+        Router::new()
+            .route(
+                "/channels/2/typing",
+                post({
+                    let pulses = Arc::clone(&pulses);
+                    let model_ready = Arc::clone(&model_ready);
+                    move |headers: HeaderMap| {
+                        let pulses = Arc::clone(&pulses);
+                        let model_ready = Arc::clone(&model_ready);
+                        async move {
+                            assert_eq!(
+                                headers["authorization"],
+                                "Bot synthetic-discord-credential"
+                            );
+                            if pulses.fetch_add(1, Ordering::Relaxed) == 1 {
+                                model_ready.notify_one();
+                            }
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/channels/2/messages",
+                post({
+                    let messages = Arc::clone(&messages);
+                    move |Json(body): Json<Value>| {
+                        let messages = Arc::clone(&messages);
+                        async move {
+                            messages.lock().unwrap().push(body);
+                            StatusCode::CREATED
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/responses",
+                post(move |Json(body): Json<Value>| {
+                    let model_ready = Arc::clone(&model_ready);
+                    async move {
+                        let size = if body["input"][0]["content"] == "Generate the weekly report." {
+                            model_ready.notified().await;
+                            768 * 1024
+                        } else {
+                            assert_eq!(body["input"][0]["content"], "Test the response cap.");
+                            5 * 1024 * 1024
+                        };
+                        Json(json!({
+                            "status": "completed",
+                            "model": "gpt-6-luna",
+                            "output": [{"type":"message","role":"assistant","content":[
+                                {"type":"output_text","text":"Here is the weekly report."}
+                            ]}],
+                            "usage": {"input_tokens": 120, "output_tokens": 10},
+                            "provider_metadata": "x".repeat(size),
+                        }))
+                    }
+                }),
+            ),
+    )
+    .await;
+    let app = App::with_test_discord(
+        App::with_test_responses(
+            App::new(
+                Config::default(),
+                Secrets::fixture(&[
+                    ("OPENAI_API_KEY", "synthetic-openai-credential"),
+                    ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+                ]),
+                Db::fixture().await,
+                "form-token".into(),
+            )
+            .unwrap(),
+            format!("{url}/responses"),
+        ),
+        url,
+    );
+    assert!(
+        app.db
+            .save_group(None, "reviewers", true, &["101".into()])
+            .await
+            .unwrap()
+    );
+    assert!(
+        app.db
+            .save_report_prompt("weekly", "Generate the weekly report.", true)
+            .await
+            .unwrap()
+    );
+    let requester = Requester::Discord {
+        user_id: 101,
+        channel: None,
+    };
+    let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(16),
+        crate::discord::process(
+            &app,
+            attempt,
+            (None, 2),
+            500,
+            "Report weekly".into(),
+            requester,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pulses.load(Ordering::Relaxed), 2);
+    {
+        let messages = messages.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"], "Here is the weekly report.");
+        assert_eq!(messages[0]["allowed_mentions"]["parse"], json!([]));
+    }
+    let stats = app.db.overview(7).await.unwrap();
+    assert_eq!(stats.recent[0].status, "completed");
+    assert_eq!((stats.models[0].input, stats.models[0].output), (120, 10));
+    let attempt = app.db.begin_reply(501).await.unwrap().unwrap();
+    assert_eq!(
+        app.answer(&attempt, "Test the response cap.", Requester::Preview)
+            .await,
+        Err(MODEL_TRANSPORT_LIMIT)
+    );
 }
 
 #[tokio::test]
