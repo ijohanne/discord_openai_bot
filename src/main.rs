@@ -2,6 +2,7 @@ mod access;
 mod admin;
 mod channels;
 mod config;
+mod conversation;
 mod db;
 mod discord;
 mod mcp;
@@ -93,12 +94,14 @@ async fn run() -> Result<()> {
     }
     let gateway = tokio::spawn(discord::listen(Arc::clone(&app)));
     let scheduler = tokio::spawn(schedules::run(Arc::clone(&app)));
+    let conversation_expiry = tokio::spawn(conversation::expire(Arc::clone(&app)));
     eprintln!("Admin HTTP listener is ready.");
     let result = axum::serve(listener, admin::router(app))
         .with_graceful_shutdown(shutdown())
         .await;
     gateway.abort();
     scheduler.abort();
+    conversation_expiry.abort();
     result.map_err(|_| "Admin HTTP listener stopped unexpectedly")
 }
 

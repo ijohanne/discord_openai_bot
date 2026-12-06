@@ -4,7 +4,7 @@ use askama::Template;
 use axum::{
     Form, Json, Router,
     extract::{DefaultBodyLimit, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
@@ -95,7 +95,16 @@ pub fn router(app: Arc<App>) -> Router {
 
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut response = if authorized(request.headers(), app.secrets.get("ADMIN_PASSWORD")) {
-        next.run(request).await
+        let may_change_access =
+            request.method() == Method::POST || request.uri().path() == "/mcp/oauth/callback";
+        if may_change_access {
+            app.conversations.invalidate();
+        }
+        let response = next.run(request).await;
+        if may_change_access {
+            app.conversations.invalidate();
+        }
+        response
     } else {
         (
             StatusCode::UNAUTHORIZED,

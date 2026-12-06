@@ -126,6 +126,114 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
+async fn discord_followups_get_the_delivered_exchange_only_in_the_same_conversation() {
+    let fixture = Arc::new(Fixture::default());
+    let url = serve(
+        Router::new()
+            .route(
+                "/responses",
+                post(
+                    |State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                        let input = body["input"].as_array().unwrap();
+                        let message = input.last().unwrap()["content"].as_str().unwrap();
+                        let text = match (message, input.len()) {
+                            ("Show me the bottom 20 over the past three periods.", 1) => {
+                                "One shared ranking or one ranking per period?"
+                            }
+                            ("One shared.", 3) => "Here is one shared ranking.",
+                            _ => "I need more context.",
+                        };
+                        fixture.requests.lock().unwrap().push(body);
+                        Json(json!({
+                            "status":"completed","model":"gpt-6-luna",
+                            "output":[{"type":"message","role":"assistant","content":[
+                                {"type":"output_text","text":text}
+                            ]}],
+                            "usage":{"input_tokens":20,"output_tokens":10}
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/channels/{channel}/messages",
+                post(
+                    |State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                        fixture.calls.lock().unwrap().push(body);
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&fixture)),
+    )
+    .await;
+    let app = App::new(
+        Config::default(),
+        Secrets::fixture(&[
+            ("OPENAI_API_KEY", "synthetic-openai-credential"),
+            ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+        ]),
+        Db::fixture().await,
+        "form-token".into(),
+    )
+    .unwrap();
+    let app = App::with_test_discord(
+        App::with_test_responses(app, format!("{url}/responses")),
+        url,
+    );
+    app.db
+        .save_group(None, "members", true, &["101".into(), "102".into()])
+        .await
+        .unwrap();
+    for (message, user, channel, input) in [
+        (
+            600,
+            101,
+            42,
+            "Show me the bottom 20 over the past three periods.",
+        ),
+        (601, 101, 42, "One shared."),
+        (602, 102, 42, "One shared."),
+        (603, 101, 43, "One shared."),
+    ] {
+        let attempt = app.db.begin_reply(message).await.unwrap().unwrap();
+        crate::discord::process(
+            &app,
+            attempt,
+            (None, channel),
+            message,
+            input.to_owned(),
+            Requester::Discord {
+                user_id: user,
+                channel: None,
+            },
+        )
+        .await;
+    }
+
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1]["store"], false);
+    assert_eq!(
+        requests[1]["input"],
+        json!([
+            {"role":"user","content":"Show me the bottom 20 over the past three periods."},
+            {"role":"assistant","content":"One shared ranking or one ranking per period?"},
+            {"role":"user","content":"One shared."},
+        ])
+    );
+    for request in &requests[2..] {
+        assert_eq!(
+            request["input"],
+            json!([{"role":"user","content":"One shared."}])
+        );
+    }
+    let posts = fixture.calls.lock().unwrap();
+    assert_eq!(posts[1]["content"], "Here is one shared ranking.");
+    assert_eq!(posts[2]["content"], "I need more context.");
+    assert_eq!(posts[3]["content"], "I need more context.");
+}
+
+#[tokio::test]
 async fn records_usage_when_openai_runs_out_of_output_tokens() {
     let responses_url = serve(Router::new().route(
         "/responses",

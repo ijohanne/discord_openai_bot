@@ -159,6 +159,8 @@ The dashboard counts Discord replies and failures and shows daily input and outp
 
 A draft becomes a separate revision when saved. Test it with a sample mention in **System prompt**. Tests use an empty group list and may call tools enabled for everyone. Answers appear in the authenticated dashboard. Publish the saved draft to activate it, or restore a previously published version from the same page. Each attempt references the exact version it used. An in-progress reply keeps the version it started with.
 
+Discord follow-ups use up to three recent exchanges between the bot and the same user in the same DM, channel, or thread. The bot remembers delivered replies for 10 minutes after the last exchange, in memory only. Admin updates and restarts clear that context. A guild follow-up still needs a direct mention. Schedules and dashboard prompt tests start with an empty conversation. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state#manually-manage-conversation-state)
+
 The app persists Discord message IDs for deduplication, attempt status and timings, prompt version IDs, and API usage. It keeps mention text, preview input, MCP results, and answer text in memory only. API calls use `store: false`, and the bot sends accumulated tool context only within the current turn. On restart, interrupted attempts are recorded as failures. Those Discord message IDs stay claimed to avoid duplicate replies, including after an ambiguous delivery. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
 
 ## First deployment check

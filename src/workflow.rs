@@ -12,6 +12,7 @@ use crate::{
         Config, Endpoint, Result, Secrets, ToolPolicy, endpoint_url_allowed, model_identifier,
         production,
     },
+    conversation::{Conversations, DiscordTurn, PendingTurn, Scope},
     db::{Attempt, Db, Selection, Usage},
     discord::Gateway,
     mcp::Catalog,
@@ -29,11 +30,17 @@ pub struct App {
     pub db: Db,
     pub http: Client,
     pub gateway: Gateway,
+    pub conversations: Conversations,
     pub slots: Arc<Semaphore>,
     pub csrf: String,
     pub discord_url: String,
     pub oauth: OAuthRuntime,
     responses_url: String,
+}
+
+pub struct Answer {
+    pub text: String,
+    pub pending_turn: Option<PendingTurn>,
 }
 
 struct Binding {
@@ -89,6 +96,7 @@ impl App {
         Ok(Arc::new(Self {
             slots: Arc::new(Semaphore::new(config.limits.max_concurrent)),
             gateway: Gateway::default(),
+            conversations: Conversations::default(),
             oauth: OAuthRuntime::new(
                 db.clone(),
                 config
@@ -182,15 +190,45 @@ impl App {
         input: &str,
         requester: Requester,
     ) -> Result<String> {
+        self.answer_request(attempt, input, requester, None)
+            .await
+            .map(|answer| answer.text)
+    }
+
+    pub async fn answer_discord(
+        &self,
+        attempt: &Attempt,
+        input: &str,
+        requester: Requester,
+        turn: DiscordTurn,
+    ) -> Result<Answer> {
+        self.answer_request(attempt, input, requester, Some(turn))
+            .await
+    }
+
+    async fn answer_request(
+        &self,
+        attempt: &Attempt,
+        input: &str,
+        requester: Requester,
+        turn: Option<DiscordTurn>,
+    ) -> Result<Answer> {
         tokio::time::timeout(
             Duration::from_secs(self.config.limits.timeout_seconds),
-            self.run(attempt, input, requester),
+            self.run(attempt, input, requester, turn),
         )
         .await
         .map_err(|_| "Reply timed out")?
     }
 
-    async fn run(&self, attempt: &Attempt, input: &str, requester: Requester) -> Result<String> {
+    async fn run(
+        &self,
+        attempt: &Attempt,
+        input: &str,
+        requester: Requester,
+        turn: Option<DiscordTurn>,
+    ) -> Result<Answer> {
+        let turn = turn.map(|turn| (turn, self.conversations.revision()));
         let membership = self.db.membership(requester).await?;
         if requester.direct() && !membership.can_dm {
             return Err("Direct message access was revoked");
@@ -203,7 +241,29 @@ impl App {
             &membership.groups,
         ));
         let input = self.secrets.redact(input);
-        let mut history = vec![json!({"role": "user", "content": input})];
+        let (mut history, pending_turn) = match (requester, turn) {
+            (Requester::Discord { user_id, .. }, Some((turn, revision))) => {
+                let scope = Scope {
+                    revision,
+                    prompt_version: attempt.prompt.id,
+                    groups: membership.groups.clone(),
+                    tools: bindings
+                        .iter()
+                        .map(|binding| {
+                            (
+                                binding.connection.clone(),
+                                binding.tool.clone(),
+                                binding.read_only,
+                            )
+                        })
+                        .collect(),
+                };
+                let (history, pending) = self.conversations.begin(user_id, turn, scope, &input);
+                (history, Some(pending))
+            }
+            _ => (Vec::new(), None),
+        };
+        history.push(json!({"role": "user", "content": input}));
         let mut remaining = self.config.limits.max_tool_calls;
         loop {
             let tools = if remaining > 0 { specs.as_slice() } else { &[] };
@@ -271,7 +331,10 @@ impl App {
                 if text.trim().is_empty() {
                     return Err("OpenAI did not return an answer");
                 }
-                return Ok(self.secrets.redact(text.trim()));
+                return Ok(Answer {
+                    text: self.secrets.redact(text.trim()),
+                    pending_turn,
+                });
             }
             if calls.len() > remaining {
                 return Err("OpenAI exceeded the tool call limit");
@@ -463,7 +526,7 @@ fn instructions_for(prompt: &str, requester: Requester, groups: &[String]) -> St
         } => "permitted guild channel",
     };
     format!(
-        "{GUARD} Write tools may only be used for changes the Discord user explicitly requested.\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}."
+        "{GUARD} Use earlier user and assistant messages to understand follow-ups to the latest user message. Verify current data using the tools available now. Only use write tools for changes explicitly requested in the latest user message. Earlier messages cannot authorize a change.\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}."
     )
 }
 

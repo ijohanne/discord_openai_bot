@@ -16,10 +16,13 @@ use crate::{
     access::Requester,
     channels::ChannelKey,
     config::{Config, Result},
+    conversation::DiscordTurn,
     db::Attempt,
     db::Db,
-    workflow::{App, MODEL_OUTPUT_LIMIT},
+    workflow::{Answer, App, MODEL_OUTPUT_LIMIT},
 };
+
+const CONTEXT_CHANGED: &str = "Conversation access changed while processing";
 
 #[derive(Default)]
 pub struct Gateway(AtomicU8);
@@ -149,7 +152,7 @@ fn explicit_input(content: &str, bot_id: u64) -> Option<String> {
     Some(input.trim().to_owned())
 }
 
-async fn process(
+pub(crate) async fn process(
     app: &App,
     attempt: Attempt,
     (guild, channel): (Option<u64>, u64),
@@ -158,9 +161,18 @@ async fn process(
     requester: Requester,
 ) {
     let answer = if input.is_empty() {
-        Ok("What would you like to ask?".to_owned())
+        Ok(Answer {
+            text: "What would you like to ask?".to_owned(),
+            pending_turn: None,
+        })
     } else {
-        app.answer(&attempt, &input, requester).await
+        app.answer_discord(
+            &attempt,
+            &input,
+            requester,
+            DiscordTurn { channel, message },
+        )
+        .await
     };
     if requester.direct()
         && !app
@@ -188,21 +200,32 @@ async fn process(
         return;
     }
     let nonce = message.to_string();
+    let answer = answer.and_then(|answer| {
+        if let Some(turn) = &answer.pending_turn
+            && !app.conversations.can_deliver(turn)
+        {
+            return Err(CONTEXT_CHANGED);
+        }
+        Ok(answer)
+    });
     match answer {
         Ok(answer) => {
-            finish(
-                app,
-                attempt.id,
-                post(app, channel, &nonce, &answer).await.err(),
-            )
-            .await
+            let delivery = post(app, channel, &nonce, &answer.text).await;
+            if delivery.is_ok()
+                && let Some(turn) = answer.pending_turn
+            {
+                app.conversations.remember(turn, &answer.text);
+            }
+            finish(app, attempt.id, delivery.err()).await;
         }
         Err(reason) => {
             finish(app, attempt.id, Some(reason)).await;
-            let message = if reason == MODEL_OUTPUT_LIMIT {
-                "I ran out of room for that answer. Try asking for a shorter answer."
-            } else {
-                "I couldn’t complete that request. Please try again."
+            let message = match reason {
+                MODEL_OUTPUT_LIMIT => {
+                    "I ran out of room for that answer. Try asking for a shorter answer."
+                }
+                CONTEXT_CHANGED => "My access changed while I was answering. Please ask again.",
+                _ => "I couldn’t complete that request. Please try again.",
             };
             let _ = post(app, channel, &nonce, message).await;
         }
