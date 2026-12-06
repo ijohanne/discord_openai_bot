@@ -19,7 +19,7 @@ use crate::{
     access::{Group, Requester, ToolScope, parse_group},
     config::{Result, endpoint_url_allowed, identifier, production},
     db::{DashboardConnection, Overview, Prompts},
-    discord::finish,
+    discord::{finish, render_markdown},
     mcp::Catalog,
     oauth::{Callback, client_metadata, random_id},
     workflow::App,
@@ -1080,7 +1080,15 @@ async fn test_prompt(app: &App, form: PromptForm) -> Response {
     let answer = app.answer(&attempt, input, Requester::Preview).await;
     finish(app, attempt.id, answer.as_ref().err().copied()).await;
     match answer {
-        Ok(text) => show_prompts(app, Some("Prompt test completed."), None, Some(text)).await,
+        Ok(text) => {
+            show_prompts(
+                app,
+                Some("Prompt test completed."),
+                None,
+                Some(render_markdown(&text).into_owned()),
+            )
+            .await
+        }
         Err(reason) => show_prompts(app, None, Some(reason), None).await,
     }
 }

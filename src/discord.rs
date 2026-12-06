@@ -1,10 +1,14 @@
 use std::{
+    borrow::Cow,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
+
+mod format;
+pub(crate) use format::render_markdown;
 
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -211,10 +215,10 @@ pub(crate) async fn process(
     match answer {
         Ok(answer) => {
             let delivery = post(app, channel, &nonce, &answer.text).await;
-            if delivery.is_ok()
+            if let Ok(ref rendered) = delivery
                 && let Some(turn) = answer.pending_turn
             {
-                app.conversations.remember(turn, &answer.text);
+                app.conversations.remember(turn, rendered);
             }
             finish(app, attempt.id, delivery.err()).await;
         }
@@ -441,9 +445,15 @@ pub async fn channel_label(app: &App, key: ChannelKey) -> Result<String> {
     Ok(format!("#{}", app.secrets.redact(&name)))
 }
 
-pub async fn post(app: &App, channel: u64, nonce: &str, content: &str) -> Result<()> {
+pub async fn post<'a>(
+    app: &App,
+    channel: u64,
+    nonce: &str,
+    content: &'a str,
+) -> Result<Cow<'a, str>> {
     let path = format!("/channels/{channel}/messages");
-    for (index, part) in message_parts(content, app.config.limits.max_reply_chars).enumerate() {
+    let rendered = render_markdown(content);
+    for (index, part) in message_parts(&rendered, app.config.limits.max_reply_chars).enumerate() {
         let body = if index == 0 {
             reply_body(nonce, part)
         } else {
@@ -451,7 +461,7 @@ pub async fn post(app: &App, channel: u64, nonce: &str, content: &str) -> Result
         };
         post_message(app, &path, &body).await?;
     }
-    Ok(())
+    Ok(rendered)
 }
 
 fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
@@ -468,8 +478,13 @@ fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
         let end = if let Some(end) = overflow {
             let prefix = &text[..end];
             prefix
-                .rfind('\n')
-                .filter(|&line_break| line_break >= end / 2)
+                .rfind("\n\n")
+                .filter(|&paragraph_break| paragraph_break >= end / 2)
+                .or_else(|| {
+                    prefix
+                        .rfind('\n')
+                        .filter(|&line_break| line_break >= end / 2)
+                })
                 .or_else(|| {
                     prefix
                         .rfind(char::is_whitespace)

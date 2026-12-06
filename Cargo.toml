@@ -29,3 +29,4 @@ toml = "0.9"
 twilight-gateway = { version = "0.17", default-features = false, features = ["rustls-webpki-roots"] }
 twilight-model = "0.17"
 url = { version = "2", features = ["serde"] }
+pulldown-cmark = { version = "0.13", default-features = false }

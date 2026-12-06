@@ -276,7 +276,7 @@ async fn records_usage_when_openai_runs_out_of_output_tokens() {
 }
 
 #[tokio::test]
-async fn long_rankings_are_delivered_in_order_without_truncation() {
+async fn markdown_rankings_are_rendered_before_ordered_discord_delivery() {
     let fixture = Arc::new(Fixture::default());
     let discord_url = serve(
         Router::new()
@@ -303,10 +303,15 @@ async fn long_rankings_are_delivered_in_order_without_truncation() {
         .unwrap(),
         discord_url,
     );
-    let ranking = (1..=20)
-        .map(|rank| format!("{rank}. Player {rank:02} — {rank} points"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let rows = (1..=20).map(|rank| format!("| {rank} | Player {rank:02} | {rank} |"));
+    let ranking = [
+        "| # | Player | Points |".to_owned(),
+        "| --- | --- | ---: |".to_owned(),
+    ]
+    .into_iter()
+    .chain(rows)
+    .collect::<Vec<_>>()
+    .join("\n");
 
     crate::discord::post(&app, 42, "500", &ranking)
         .await
@@ -325,12 +330,15 @@ async fn long_rankings_are_delivered_in_order_without_truncation() {
         assert_eq!(message["allowed_mentions"]["parse"], json!([]));
         assert!(message["content"].as_str().unwrap().encode_utf16().count() <= 64);
     }
-    let posted = messages
+    let posted: Vec<_> = messages
         .iter()
-        .map(|message| message["content"].as_str().unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(posted, ranking);
+        .flat_map(|message| message["content"].as_str().unwrap().lines())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let expected = (1..=20)
+        .map(|rank| format!("**{rank}. Player {rank:02}** · Points: {rank}"))
+        .collect::<Vec<_>>();
+    assert_eq!(posted, expected);
 }
 
 #[tokio::test]

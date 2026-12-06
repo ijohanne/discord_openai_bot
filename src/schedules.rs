@@ -312,4 +312,5 @@ async fn deliver(app: &App, run: &ScheduleRun) -> Result<()> {
         &text,
     )
     .await
+    .map(|_| ())
 }
