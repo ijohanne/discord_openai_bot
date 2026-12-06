@@ -1,0 +1,57 @@
+{% extends "layout.html" %}
+{% block content %}
+<header class="page-head">
+  <h1>Discord groups</h1>
+  <p>Manage who can DM the bot. Grant groups access to individual tools in <a href="/mcp">MCP connections</a>.</p>
+</header>
+<div class="prompt-layout">
+  <section class="panel" aria-labelledby="saved-groups">
+    <header class="panel-head"><h2 id="saved-groups">Saved groups</h2></header>
+    {% if groups.is_empty() %}
+    <p class="empty">Create a group to give its members DM or tool access.</p>
+    {% endif %}
+    {% for group in groups %}
+    <article class="connection group">
+      <details>
+        <summary>
+          <span class="group-name">{{ group.name }}</span>
+          <span class="group-meta"><span>{{ group.members.len() }} {% if group.members.len() == 1 %}member{% else %}members{% endif %}</span><span {% if group.allow_dm %}class="dm-allowed"{% endif %}>{% if group.allow_dm %}DMs allowed{% else %}DMs off{% endif %}</span></span>
+        </summary>
+        <form class="form-section group-edit" method="post" action="/groups">
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <input type="hidden" name="id" value="{{ group.id }}">
+          <label for="name-{{ group.id }}">Group name</label>
+          <input id="name-{{ group.id }}" name="name" value="{{ group.name }}" required maxlength="32" pattern="[A-Za-z0-9_\-]+" autocomplete="off">
+          <label for="members-{{ group.id }}">Discord user IDs</label>
+          <textarea id="members-{{ group.id }}" name="members" rows="4" spellcheck="false" aria-describedby="member-format">{{ group.members.join("\n") }}</textarea>
+          <label class="check"><input type="checkbox" name="allow_dm" value="1" {% if group.allow_dm %}checked{% endif %}> Allow members to DM the bot</label>
+          <button name="action" value="save">Save group</button>
+        </form>
+        <details class="remove group-remove">
+          <summary>Remove group</summary>
+          <form method="post" action="/groups">
+            <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+            <input type="hidden" name="id" value="{{ group.id }}">
+            <p>This clears the group’s tool grants and DM permission.</p>
+            <button class="danger" name="action" value="remove">Remove {{ group.name }}</button>
+          </form>
+        </details>
+      </details>
+    </article>
+    {% endfor %}
+  </section>
+  <section class="panel revisions" aria-labelledby="add-group">
+    <header class="panel-head"><h2 id="add-group">Create group</h2></header>
+    <form class="form-section" method="post" action="/groups">
+      <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+      <label for="new-name">Group name</label>
+      <input id="new-name" name="name" required maxlength="32" pattern="[A-Za-z0-9_\-]+" autocomplete="off">
+      <label for="new-members">Discord user IDs</label>
+      <textarea id="new-members" name="members" rows="4" spellcheck="false" aria-describedby="member-format"></textarea>
+      <small id="member-format">Copy user IDs with Discord Developer Mode. Separate IDs with a line break, space, or comma.</small>
+      <label class="check"><input type="checkbox" name="allow_dm" value="1"> Allow members to DM the bot</label>
+      <button class="primary" name="action" value="save">Create group</button>
+    </form>
+  </section>
+</div>
+{% endblock %}

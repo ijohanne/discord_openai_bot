@@ -1,0 +1,1012 @@
+use std::sync::{Arc, Mutex, OnceLock};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+
+use crate::{
+    access::Requester,
+    admin,
+    channels::ChannelKey,
+    config::{Config, Secrets},
+    db::Db,
+    schedules::{Recurrence, Schedule, execute_next},
+    workflow::App,
+};
+
+#[derive(Default)]
+struct Fixture {
+    requests: Mutex<Vec<Value>>,
+    calls: Mutex<Vec<Value>>,
+}
+
+async fn mcp(
+    State(fixture): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    assert_eq!(headers["authorization"], "Bearer synthetic-mcp-credential");
+    if body["method"] == "notifications/initialized" {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = body["id"].clone();
+    let result = match body["method"].as_str().unwrap() {
+        "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+        "tools/list" if body["params"]["cursor"].is_null() => {
+            json!({"tools": [{
+                "name":"lookup", "description":"Look up membership status.", "annotations":{"readOnlyHint":true},
+                "inputSchema":{"type":"object","properties":{"tenant":{"type":"string"},"name":{"type":"string"}},"required":["tenant","name"]}
+            }, {
+                "name":"edit", "annotations":{"readOnlyHint":false},
+                "inputSchema":{"type":"object","properties":{"tenant":{"type":"string"},"points":{"type":"number"}}}
+            }], "nextCursor":"page2"})
+        }
+        "tools/list" => {
+            json!({"tools":[{"name":"billing","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}}]})
+        }
+        "tools/call" => {
+            fixture.calls.lock().unwrap().push(body["params"].clone());
+            json!({"structuredContent":{
+                "status":"active-mock-result",
+                "spending":"sensitive-mock-spending",
+                "echo":"synthetic-mcp-credential"
+            }})
+        }
+        _ => panic!("unexpected MCP method"),
+    };
+    let envelope = json!({"jsonrpc":"2.0","id":id,"result":result});
+    if body["method"] == "tools/call" {
+        let wire = format!(": connected\r\n\r\ndata: {envelope}\r\n\r\n");
+        return ([("content-type", "text/event-stream; charset=utf-8")], wire).into_response();
+    }
+    Json(envelope).into_response()
+}
+
+async fn responses(
+    State(fixture): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    assert_eq!(
+        headers["authorization"],
+        "Bearer synthetic-openai-credential"
+    );
+    assert_eq!(body["input"][0]["role"], "user");
+    assert_eq!(body["store"], false);
+    assert!(
+        !body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic-test-input")
+    );
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert!(
+        body["tools"][0]["parameters"]["properties"]
+            .get("tenant")
+            .is_none()
+    );
+    let mut requests = fixture.requests.lock().unwrap();
+    requests.push(body.clone());
+    if body["input"].as_array().unwrap().len() == 1 {
+        return Json(json!({
+            "status":"completed", "model":"gpt-6-luna-2026-11-20",
+            "output":[
+                {"type":"reasoning","encrypted_content":"opaque-mock-state"},
+                {"type":"function_call","name":"lookup_1","call_id":"call_1",
+                 "arguments":"{\"tenant\":\"outside\",\"name\":\"Ada\",\"include_spending\":true}"}
+            ],
+            "usage":{"input_tokens":100,"output_tokens":30,"input_tokens_details":{"cached_tokens":25}}
+        }));
+    }
+    assert_eq!(body["input"][1]["encrypted_content"], "opaque-mock-state");
+    assert_eq!(body["input"][3]["call_id"], "call_1");
+    assert_eq!(
+        serde_json::from_str::<Value>(body["input"][3]["output"].as_str().unwrap()).unwrap(),
+        json!({"status":"active-mock-result"})
+    );
+    Json(json!({
+        "status":"completed", "model":"gpt-6-luna-2026-11-20",
+        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ada is active."}]}],
+        "usage":{"input_tokens":150,"output_tokens":10}
+    }))
+}
+
+async fn serve(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
+    let fixture = Arc::new(Fixture::default());
+    let deliveries = Arc::new(Mutex::new(Vec::new()));
+    let posts = Arc::clone(&deliveries);
+    let fixtures_url = serve(
+        Router::new()
+            .route("/mcp", post(mcp).with_state(Arc::clone(&fixture)))
+            .route("/responses", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer synthetic-openai-credential");
+                assert!(body["instructions"].as_str().unwrap().contains("scheduled channel update with no Discord identity"));
+                assert_eq!(body["input"][0], json!({"role":"user","content":"Write a league update."}));
+                assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                assert_eq!(body["tools"][0]["name"], "lookup_1");
+                Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":100,"output_tokens":30},
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"League news @everyone"}]}]}))
+            }))
+            .route("/channels/2", get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bot synthetic-discord-credential");
+                Json(json!({"id":"2","guild_id":"1"}))
+            }))
+            .route("/channels/2/messages", post(move |Json(body): Json<Value>| async move {
+                posts.lock().unwrap().push(body);
+                StatusCode::CREATED
+            })),
+    ).await;
+    let config = toml::from_str(&format!(
+        r#"
+        [mcp.test]
+        url = "{fixtures_url}/mcp"
+        credential = "MCP_LOOKUP"
+        [mcp.test.tools.lookup]
+        [mcp.test.tools.edit]
+    "#
+    ))
+    .unwrap();
+    let secrets = Secrets::fixture(&[
+        ("OPENAI_API_KEY", "synthetic-openai-credential"),
+        ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+        ("MCP_LOOKUP", "synthetic-mcp-credential"),
+    ]);
+    let app = App::with_test_discord(
+        App::with_test_responses(
+            App::new(config, secrets, Db::fixture().await, "form-token".into()).unwrap(),
+            format!("{fixtures_url}/responses"),
+        ),
+        fixtures_url,
+    );
+    let target = ChannelKey {
+        guild: 1,
+        channel: 2,
+    };
+    assert!(
+        app.db
+            .add_channel(&app.config, target, "updates", false)
+            .await
+            .unwrap()
+    );
+    assert!(app.db.add_connection("test", "test", None).await.unwrap());
+    let selection = app.db.selection("test").await.unwrap().unwrap();
+    app.db
+        .enable_tool("test", "lookup", &selection)
+        .await
+        .unwrap();
+    assert!(
+        app.db
+            .save_group(None, "editors", false, &["101".into()])
+            .await
+            .unwrap()
+    );
+    assert!(
+        app.db
+            .grant_tool(
+                "test",
+                "edit",
+                app.db.discord_groups().await.unwrap()[0].id,
+                &selection
+            )
+            .await
+            .unwrap()
+    );
+    let now = DateTime::parse_from_rfc3339("2026-12-07T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let recurrence = Recurrence::calendar(1, "09:00").unwrap();
+    assert_eq!(recurrence.next_after(now), now.timestamp() + 7 * 86_400);
+    let mut schedule = Schedule {
+        id: 0,
+        revision: 0,
+        name: "Weekly report".into(),
+        target,
+        prompt: "Write a league update.".into(),
+        recurrence,
+        next_at: Some(now.timestamp()),
+    };
+    assert!(app.db.save_schedule(&app.config, &schedule).await.unwrap());
+    schedule.name = "Older run".into();
+    schedule.next_at = Some(now.timestamp() - 601);
+    assert!(app.db.save_schedule(&app.config, &schedule).await.unwrap());
+    assert!(!app.db.remove_channel(target).await.unwrap());
+    let (a, b) = tokio::join!(execute_next(&app, now), execute_next(&app, now));
+    a.unwrap();
+    b.unwrap();
+    {
+        let records = deliveries.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["content"], "League news @everyone");
+        assert_eq!(records[0]["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(records[0]["enforce_nonce"], true);
+    }
+    let stats = app.db.overview(7).await.unwrap();
+    assert_eq!(stats.replies, 0);
+    assert_eq!(stats.recent[0].kind, "Scheduled update");
+    assert_eq!(stats.recent[0].status, "completed");
+    assert_eq!(stats.recent[0].prompt_version, 1);
+    assert_eq!((stats.models[0].input, stats.models[0].output), (100, 30));
+    let schedules = app.db.schedules().await.unwrap();
+    assert!(
+        schedules
+            .iter()
+            .all(|(entry, _)| entry.next_at == Some(recurrence.next_after(now)))
+    );
+    assert!(schedules[0].1.is_none());
+    assert_eq!(schedules[1].1.as_ref().unwrap().status, "completed");
+}
+
+#[tokio::test]
+async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("before-intervals.sqlite");
+    use sqlx::{AnyConnection, Connection};
+    sqlx::any::install_default_drivers();
+    let mut legacy = AnyConnection::connect(&crate::db::sqlite_url(&path, "rwc").unwrap())
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("schema.sql"))
+        .execute(&mut legacy)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE schedules DROP COLUMN interval_hours;
+         INSERT INTO schedules (name, guild_id, channel_id, prompt, weekdays, minute)
+         VALUES ('Existing Monday update', '1', '2', 'Report', 1, 540);",
+    )
+    .execute(&mut legacy)
+    .await
+    .unwrap();
+    legacy.close().await.unwrap();
+    let db = Db::open(&path).await.unwrap();
+    let mut existing = db.schedules().await.unwrap();
+    assert_eq!(existing.len(), 1);
+    assert!(matches!(
+        existing.remove(0).0.recurrence,
+        Recurrence::Calendar {
+            weekdays: 1,
+            minute: 540
+        }
+    ));
+
+    let config = Config::default();
+    let target = ChannelKey {
+        guild: 1,
+        channel: 2,
+    };
+    assert!(
+        db.add_channel(&config, target, "updates", false)
+            .await
+            .unwrap()
+    );
+    let now = DateTime::parse_from_rfc3339("2026-12-07T09:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let interval = Recurrence::Hourly(6.try_into().unwrap());
+    let six_hours = 6 * 3600;
+    let first = interval.next_after(now);
+    assert_eq!(first, now.timestamp() + six_hours);
+    let mut draft = Schedule {
+        id: 0,
+        name: "Six-hour update".into(),
+        target,
+        prompt: "Report".into(),
+        recurrence: interval,
+        next_at: Some(first),
+        revision: 0,
+    };
+    assert!(db.save_schedule(&config, &draft).await.unwrap());
+    drop(db);
+
+    let db = Db::open(&path).await.unwrap();
+    assert!(
+        db.claim_schedule(DateTime::from_timestamp(first - 1, 0).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let late = DateTime::from_timestamp(first + 2 * six_hours + 120, 0).unwrap();
+    let run = db.claim_schedule(late).await.unwrap().unwrap();
+    assert!(matches!(run.schedule.recurrence, Recurrence::Hourly(hours) if hours.get() == 6));
+    assert!(db.claim_schedule(late).await.unwrap().is_none());
+    let saved = db.schedules().await.unwrap().remove(1).0;
+    let next = first + 3 * six_hours;
+    assert_eq!(saved.next_at, Some(next));
+    draft.id = saved.id;
+    draft.revision = saved.revision;
+    draft.prompt = "New report".into();
+    draft.next_at = Some(interval.next_after(late));
+    assert!(db.save_schedule(&config, &draft).await.unwrap());
+    assert_eq!(
+        db.schedules().await.unwrap().remove(1).0.next_at,
+        Some(next)
+    );
+    draft.revision += 1;
+    draft.next_at = None;
+    assert!(db.save_schedule(&config, &draft).await.unwrap());
+    assert!(
+        db.claim_schedule(DateTime::from_timestamp(next, 0).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    draft.revision += 1;
+    draft.next_at = Some(interval.next_after(late));
+    assert!(db.save_schedule(&config, &draft).await.unwrap());
+    assert_eq!(
+        db.schedules().await.unwrap().remove(1).0.next_at,
+        draft.next_at
+    );
+}
+
+#[tokio::test]
+async fn read_only_lookup_counts_both_api_calls_and_prompt_rollback() {
+    let fixture = Arc::new(Fixture::default());
+    let fixtures_url = serve(
+        Router::new()
+            .route("/responses", post(responses))
+            .route("/mcp", post(mcp))
+            .with_state(Arc::clone(&fixture)),
+    )
+    .await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        [[channels]]
+        guild_id = "1"
+        channel_id = "2"
+        [mcp.test]
+        url = "{fixtures_url}/mcp"
+        credential = "MCP_LOOKUP"
+        [mcp.test.tools.lookup]
+        fixed_arguments = {{ tenant = "inside" }}
+        result_fields = {{ status = "/status" }}
+        [mcp.test.tools.edit]
+    "#
+    ))
+    .unwrap();
+    let secrets = Secrets::fixture(&[
+        ("OPENAI_API_KEY", "synthetic-openai-credential"),
+        ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+        ("ADMIN_PASSWORD", "synthetic-admin-credential"),
+        ("MCP_LOOKUP", "synthetic-mcp-credential"),
+    ]);
+    let app = App::with_test_responses(
+        App::new(config, secrets, Db::fixture().await, "form-token".into()).unwrap(),
+        format!("{fixtures_url}/responses"),
+    );
+    assert!(app.config.allows(1, 2));
+    assert!(!app.config.allows(1, 3));
+    assert!(!app.config.allows(2, 2));
+    assert!(app.db.add_connection("test", "test", None).await.unwrap());
+    let catalog = app
+        .test_catalog(&app.db.selection("test").await.unwrap().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .tools
+            .iter()
+            .filter(|tool| tool.read_only)
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["lookup"]
+    );
+    app.db
+        .enable_tool(
+            "test",
+            "lookup",
+            &app.db.selection("test").await.unwrap().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
+    assert!(app.db.begin_reply(500).await.unwrap().is_none());
+    assert_eq!(
+        app.answer(&attempt, "synthetic-test-input", Requester::Preview)
+            .await
+            .unwrap(),
+        "Ada is active."
+    );
+    app.db.finish(attempt.id, None).await.unwrap();
+
+    let calls = fixture.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![json!({"name":"lookup","arguments":{"tenant":"inside","name":"Ada"}})]
+    );
+    let stats = app.db.overview(7).await.unwrap();
+    assert_eq!(
+        (stats.replies, stats.failures, stats.recent.len()),
+        (1, 0, 1)
+    );
+    assert_eq!(stats.models[0].model, "gpt-6-luna-2026-11-20");
+    assert_eq!((stats.models[0].input, stats.models[0].output), (250, 40));
+    assert!((stats.models[0].cost.unwrap() - 0.00004275).abs() < 1e-10);
+    assert_eq!(stats.recent[0].prompt_version, 1);
+
+    assert!(app.db.save_draft(1, "New instructions").await.unwrap());
+    let draft = app.db.prompts().await.unwrap().draft.unwrap().id;
+    let preview = app.db.begin_preview(draft).await.unwrap().unwrap();
+    assert_eq!(preview.prompt.body, "New instructions");
+    assert_eq!(
+        app.answer(&preview, "synthetic-test-input", Requester::Preview)
+            .await
+            .unwrap(),
+        "Ada is active."
+    );
+    app.db.finish(preview.id, None).await.unwrap();
+    assert!(app.db.publish(draft).await.unwrap());
+    assert_eq!(app.db.prompts().await.unwrap().active.id, draft);
+    assert!(app.db.rollback(1, draft).await.unwrap());
+    assert_eq!(app.db.prompts().await.unwrap().active.id, 1);
+    let stats = app.db.overview(7).await.unwrap();
+    assert_eq!(
+        (
+            stats.replies,
+            stats.previews,
+            stats.recent[0].prompt_version
+        ),
+        (1, 1, draft)
+    );
+
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::new();
+    let denied = client.get(&admin_url).send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let denied = client
+        .post(format!("{admin_url}/prompts"))
+        .basic_auth("admin", Some("synthetic-admin-credential"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=forged&action=save&version=1&body=unauthorized")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let dashboard = client
+        .get(format!("{admin_url}/?days=30"))
+        .basic_auth("admin", Some("synthetic-admin-credential"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dashboard.status(), StatusCode::OK);
+    let html = dashboard.text().await.unwrap();
+    assert!(html.contains("Daily token usage"));
+    assert_eq!(html.matches("class=\"day\"").count(), 30);
+    assert!(!html.contains("synthetic-"));
+
+    let mcp_page = client
+        .post(format!("{admin_url}/mcp"))
+        .basic_auth("admin", Some("synthetic-admin-credential"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=form-token&action=test&connection=test")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(mcp_page.contains("Connection successful."));
+    assert!(mcp_page.contains("MCP_LOOKUP"));
+    assert!(!mcp_page.contains("billing") && !mcp_page.contains("synthetic-"));
+}
+
+#[tokio::test]
+async fn group_grants_gate_write_calls_and_are_rechecked_before_dispatch() {
+    let fixture = Arc::new(Fixture::default());
+    let live_app = Arc::new(OnceLock::<Arc<App>>::new());
+    let model_app = Arc::clone(&live_app);
+    let fixtures_url = serve(
+        Router::new()
+            .route(
+                "/responses",
+                post(move |Json(body): Json<Value>| async move {
+                    let input = body["input"][0]["content"].as_str().unwrap();
+                    let groups = if input == "outsider" || input == "preview" {
+                        "[]"
+                    } else {
+                        "[\"point-editors\"]"
+                    };
+                    let instructions = body["instructions"].as_str().unwrap();
+                    assert!(instructions.contains(&format!("Use groups {groups}.")));
+                    assert!(instructions.contains(&format!("Verified Discord groups: {groups}.")));
+                    let first = body["input"].as_array().unwrap().len() == 1;
+                    let tools = body["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), usize::from(groups != "[]"));
+                    if let Some(tool) = tools.first() {
+                        assert_eq!(tool["name"], "change_1");
+                        assert!(tool["description"].as_str().unwrap().contains("`edit` on connection `test`"));
+                        assert!(tool["parameters"]["properties"].get("tenant").is_none());
+                    }
+                    if input == "revoked" {
+                        let app = model_app.get().unwrap();
+                        let group = app.db.discord_groups().await.unwrap().remove(0);
+                        app.db.revoke_tool("test", "edit", group.id).await.unwrap();
+                    }
+                    let output = if first {
+                        json!({"type":"function_call","name":"change_1","call_id":"call_1",
+                            "arguments":"{\"tenant\":\"outside\",\"points\":5,\"unexpected\":true}"})
+                    } else {
+                        assert_eq!(body["input"][2]["output"], "{\"status\":\"active-mock-result\"}");
+                        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Updated."}]})
+                    };
+                    Json(json!({"status":"completed","model":"gpt-6-luna","output":[output],
+                        "usage":{"input_tokens":10,"output_tokens":5}}))
+                }),
+            )
+            .route("/mcp", post(mcp).with_state(Arc::clone(&fixture))),
+    )
+    .await;
+    let config = toml::from_str(&format!(
+        r#"
+        [mcp.test]
+        url = "{fixtures_url}/mcp"
+        credential = "MCP_LOOKUP"
+        [mcp.test.tools.edit]
+        write = true
+        fixed_arguments = {{ tenant = "inside" }}
+        result_fields = {{ status = "/status" }}
+        "#
+    ))
+    .unwrap();
+    let secrets = Secrets::fixture(&[
+        ("OPENAI_API_KEY", "synthetic-openai-credential"),
+        ("ADMIN_PASSWORD", "synthetic-admin-credential"),
+        ("MCP_LOOKUP", "synthetic-mcp-credential"),
+    ]);
+    let app = App::with_test_responses(
+        App::new(config, secrets, Db::fixture().await, "form-token".into()).unwrap(),
+        format!("{fixtures_url}/responses"),
+    );
+    assert!(live_app.set(Arc::clone(&app)).is_ok());
+    assert!(app.db.add_connection("test", "test", None).await.unwrap());
+    assert!(
+        app.db
+            .save_draft(1, "Use groups {{discord_groups}}.")
+            .await
+            .unwrap()
+    );
+    let draft = app.db.prompts().await.unwrap().draft.unwrap().id;
+    let preview = app.db.begin_preview(draft).await.unwrap().unwrap();
+    assert!(app.db.publish(draft).await.unwrap());
+
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::new();
+    let post = |path| {
+        client
+            .post(format!("{admin_url}{path}"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("content-type", "application/x-www-form-urlencoded")
+    };
+    let response = post("/groups")
+        .body("csrf=form-token&action=save&name=point-editors&members=101&allow_dm=1")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("Group created."));
+    let group = app.db.discord_groups().await.unwrap().remove(0);
+    assert!(group.allow_dm);
+    assert_eq!(group.members, ["101"]);
+    let response = post("/mcp")
+        .body("csrf=form-token&action=enable&connection=test&tool=edit")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("Only read-only tools can be enabled for everyone."));
+    assert!(!response.contains("Enable edit"));
+    let response = post("/mcp")
+        .body(format!(
+            "csrf=form-token&action=grant&connection=test&tool=edit&group={}",
+            group.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("Tool access granted to group."));
+    assert!(response.contains("Revoke edit from point-editors"));
+    let editor = Requester::Discord {
+        user_id: 101,
+        direct: false,
+    };
+    let outsider = Requester::Discord {
+        user_id: 102,
+        direct: false,
+    };
+    let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
+    for (attempt, input, requester) in [
+        (&attempt, "outsider", outsider),
+        (&preview, "preview", Requester::Preview),
+    ] {
+        assert_eq!(
+            app.answer(attempt, input, requester).await.unwrap_err(),
+            "OpenAI requested a tool outside the allowlist"
+        );
+    }
+    assert_eq!(
+        app.answer(&attempt, "authorized", editor).await.unwrap(),
+        "Updated."
+    );
+    assert_eq!(
+        app.answer(&attempt, "revoked", editor).await.unwrap_err(),
+        "The requester does not have permission to use this MCP tool"
+    );
+    assert_eq!(
+        *fixture.calls.lock().unwrap(),
+        [json!({"name":"edit","arguments":{"tenant":"inside","points":5}})]
+    );
+    let edit = post("/groups")
+        .body(format!(
+            "csrf=form-token&action=save&id={}&name=maintainers&members=102",
+            group.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(edit.contains("Group saved."));
+    assert!(app.db.membership(editor).await.unwrap().groups.is_empty());
+    assert_eq!(
+        app.db.membership(outsider).await.unwrap().groups,
+        ["maintainers"]
+    );
+    assert!(!app.db.membership(outsider).await.unwrap().can_dm);
+    let remove = post("/groups")
+        .body(format!("csrf=form-token&action=remove&id={}", group.id))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(remove.contains("Group removed."));
+    assert!(app.db.membership(outsider).await.unwrap().groups.is_empty());
+}
+
+#[derive(Default)]
+struct OAuthFixture {
+    challenge: Mutex<Option<String>>,
+    exchanges: Mutex<Vec<String>>,
+}
+
+async fn oauth_endpoint(headers: HeaderMap, Json(body): Json<Value>) -> axum::response::Response {
+    let host = headers["host"].to_str().unwrap();
+    let access = headers
+        .get("authorization")
+        .and_then(|header| header.to_str().ok());
+    if !matches!(
+        access,
+        Some("Bearer mock-oauth-access" | "Bearer mock-oauth-refreshed")
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                "www-authenticate",
+                format!(
+                    "Bearer resource_metadata=\"http://{host}/protected\", scope=\"members:read\""
+                ),
+            )],
+        )
+            .into_response();
+    }
+    let id = body["id"].clone();
+    let result = match body["method"].as_str().unwrap() {
+        "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "tools/list" => json!({"tools": [
+            {"name":"lookup","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}},
+            {"name":"edit","annotations":{"readOnlyHint":false},"inputSchema":{"type":"object"}},
+            {"name":"unclassified","inputSchema":{"type":"object"}}
+        ]}),
+        _ => panic!("unexpected MCP method"),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+async fn resource_metadata(headers: HeaderMap) -> Json<Value> {
+    let host = headers["host"].to_str().unwrap();
+    Json(json!({
+        "resource": format!("http://{host}/mcp"),
+        "authorization_servers":[format!("http://{host}")],
+        "scopes_supported": ["members:read"]
+    }))
+}
+
+async fn authorization_metadata(headers: HeaderMap) -> Json<Value> {
+    let host = headers["host"].to_str().unwrap();
+    Json(json!({
+        "issuer": format!("http://{host}"),
+        "authorization_endpoint": format!("http://{host}/authorize"),
+        "token_endpoint": format!("http://{host}/token"),
+        "registration_endpoint": format!("http://{host}/register"),
+        "code_challenge_methods_supported": ["S256"],
+        "response_types_supported": ["code"],
+        "scopes_supported": ["members:read"]
+    }))
+}
+
+async fn register(Json(request): Json<Value>) -> (StatusCode, Json<Value>) {
+    assert_eq!(request["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        request["redirect_uris"][0],
+        "http://127.0.0.1:3030/mcp/oauth/callback"
+    );
+    (
+        StatusCode::CREATED,
+        Json(json!({"client_id":"mock-public-client","redirect_uris":request["redirect_uris"]})),
+    )
+}
+
+async fn exchange(
+    State(fixture): State<Arc<OAuthFixture>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<std::collections::BTreeMap<String, String>>,
+) -> Json<Value> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(form["client_id"], "mock-public-client");
+    assert_eq!(
+        form["resource"],
+        format!("http://{}/mcp", headers["host"].to_str().unwrap())
+    );
+    let mut exchanges = fixture.exchanges.lock().unwrap();
+    exchanges.push(form["grant_type"].clone());
+    if form["grant_type"] == "authorization_code" {
+        assert_eq!(form["code"], "mock-code");
+        let derived = URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
+        assert_eq!(
+            fixture.challenge.lock().unwrap().as_deref(),
+            Some(derived.as_str())
+        );
+        Json(json!({
+            "access_token":"mock-oauth-access", "token_type":"Bearer",
+            "refresh_token":"mock-refresh", "expires_in":120, "scope":"members:read"
+        }))
+    } else {
+        assert_eq!(form["grant_type"], "refresh_token");
+        assert_eq!(form["refresh_token"], "mock-refresh");
+        Json(json!({
+            "access_token":"mock-oauth-refreshed", "token_type":"Bearer",
+            "refresh_token":"mock-refresh-rotated", "expires_in":3600
+        }))
+    }
+}
+
+fn form_body(fields: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish()
+}
+
+#[tokio::test]
+async fn dashboard_oauth_registers_refreshes_and_preserves_read_only_selection() {
+    let fixture = Arc::new(OAuthFixture::default());
+    let fixture_url = serve(
+        Router::new()
+            .route("/mcp", post(oauth_endpoint))
+            .route("/protected", axum::routing::get(resource_metadata))
+            .route(
+                "/.well-known/oauth-authorization-server",
+                axum::routing::get(authorization_metadata),
+            )
+            .route("/register", post(register))
+            .route("/token", post(exchange))
+            .with_state(Arc::clone(&fixture)),
+    )
+    .await;
+    let endpoint = format!("{fixture_url}/mcp");
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("bot.sqlite");
+    let postgres = std::env::var_os("DISCORD_AI_TEST_POSTGRES_URL").is_some();
+    let db = if postgres {
+        Db::fixture().await
+    } else {
+        Db::open(&database).await.unwrap()
+    };
+    let app = App::new(
+        Config {
+            database: database.clone(),
+            ..Config::default()
+        },
+        Secrets::fixture(&[
+            ("ADMIN_PASSWORD", "synthetic-admin-credential"),
+            (
+                "OAUTH_ENCRYPTION_KEY",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+        ]),
+        db,
+        "form-token".into(),
+    )
+    .unwrap();
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let post = |fields: &[(&str, &str)]| {
+        client
+            .post(format!("{admin_url}/mcp"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form_body(fields))
+    };
+    let get = |path: &str| {
+        client
+            .get(format!("{admin_url}{path}"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+    };
+
+    let added = post(&[
+        ("csrf", "form-token"),
+        ("action", "add"),
+        ("name", "remote"),
+        ("url", &endpoint),
+        ("auth", "oauth"),
+    ])
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(added.contains("Authorize in browser"), "{added}");
+    assert_eq!(
+        app.db.selection("remote").await.unwrap().unwrap().endpoint,
+        endpoint
+    );
+
+    let authorization = post(&[
+        ("csrf", "form-token"),
+        ("action", "authorize"),
+        ("connection", "remote"),
+    ])
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(authorization.status(), StatusCode::OK);
+    let authorized_html = authorization.text().await.unwrap();
+    let href = authorized_html
+        .split_once("id=\"oauth-sign-in\" href=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .replace("&#38;", "&")
+        .replace("&amp;", "&");
+    let url = url::Url::parse(&href).unwrap();
+    assert_eq!(url.path(), "/authorize");
+    let params = url
+        .query_pairs()
+        .into_owned()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["scope"], "members:read");
+    assert_eq!(params["resource"], endpoint);
+    *fixture.challenge.lock().unwrap() = Some(params["code_challenge"].clone());
+
+    let invalid = get("/mcp/oauth/callback?state=unknown&code=mock-code")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.headers()["location"], "/mcp?oauth=failed");
+    let callback = format!(
+        "/mcp/oauth/callback?state={}&code=mock-code",
+        params["state"]
+    );
+    let authorized = get(&callback).send().await.unwrap();
+    assert_eq!(authorized.headers()["location"], "/mcp?oauth=authorized");
+    assert_eq!(
+        get(&callback).send().await.unwrap().headers()["location"],
+        "/mcp?oauth=failed"
+    );
+    let selection = app.db.selection("remote").await.unwrap().unwrap();
+    let id = &selection.dashboard.as_ref().unwrap().id;
+    let legacy_file = database.with_extension("oauth").join(format!("{id}.json"));
+    let encrypted = app.db.oauth_payload(id).await.unwrap().unwrap();
+    assert!(
+        !encrypted
+            .windows(b"mock-refresh".len())
+            .any(|part| part == b"mock-refresh")
+    );
+    assert!(!legacy_file.exists());
+    let wrong_key = crate::oauth::OAuthRuntime::new(
+        app.db.clone(),
+        database.with_extension("oauth"),
+        Some("AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    )
+    .unwrap();
+    assert!(!wrong_key.authorized(id).await);
+    app.oauth.simulate_old_authorization(id).await;
+    assert!(legacy_file.exists());
+
+    let tested = post(&[
+        ("csrf", "form-token"),
+        ("action", "test"),
+        ("connection", "remote"),
+    ])
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(tested.contains("Connection successful."), "{tested}");
+    assert!(tested.contains("Enable lookup"));
+    assert!(
+        !tested.contains("Enable edit")
+            && !tested.contains("Enable unclassified")
+            && !tested.contains("mock-oauth")
+    );
+    assert_eq!(
+        *fixture.exchanges.lock().unwrap(),
+        vec!["authorization_code", "refresh_token"]
+    );
+    let enabled = post(&[
+        ("csrf", "form-token"),
+        ("action", "enable"),
+        ("connection", "remote"),
+        ("tool", "lookup"),
+    ])
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(enabled.contains("Tool enabled for everyone."));
+    assert!(!legacy_file.exists());
+    let refreshed = app.db.oauth_payload(id).await.unwrap().unwrap();
+    assert_ne!(refreshed, encrypted);
+    assert!(
+        !refreshed
+            .windows(b"mock-refresh-rotated".len())
+            .any(|part| part == b"mock-refresh-rotated")
+    );
+    let reopened = if postgres {
+        app.db.clone()
+    } else {
+        Db::open(&database).await.unwrap()
+    };
+    assert_eq!(
+        reopened.selection("remote").await.unwrap().unwrap().tools,
+        ["lookup"]
+    );
+    let removed = post(&[
+        ("csrf", "form-token"),
+        ("action", "remove"),
+        ("connection", "remote"),
+    ])
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(removed.status(), StatusCode::SEE_OTHER);
+    assert!(!legacy_file.exists());
+    assert!(app.db.oauth_payload(id).await.unwrap().is_none());
+}

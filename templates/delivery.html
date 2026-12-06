@@ -1,0 +1,133 @@
+{% extends "layout.html" %}
+{% macro schedule_fields(editor) %}
+  <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+  <input type="hidden" name="id" value="{{ editor.id }}">
+  <input type="hidden" name="revision" value="{{ editor.revision }}">
+  <label for="schedule-name-{{ editor.id }}">Update name</label>
+  <input id="schedule-name-{{ editor.id }}" name="name" value="{{ editor.name }}" maxlength="80" required>
+  <label for="schedule-target-{{ editor.id }}">Target channel</label>
+  <select id="schedule-target-{{ editor.id }}" name="target" required>
+    <option value="">Select a channel</option>
+    {% for channel in channels %}
+    <option value="{{ channel.id }}" {% if channel.id == editor.target %}selected{% endif %}>{{ channel.name }} · {{ channel.channel }}</option>
+    {% endfor %}
+  </select>
+  <div class="delivery-fields">
+    <div>
+      <label for="schedule-repeat-{{ editor.id }}">Repeat</label>
+      <select id="schedule-repeat-{{ editor.id }}" name="weekdays">
+        {% for (day_mask, label) in repeats %}
+        <option value="{{ day_mask }}" {% if editor.weekdays == *day_mask %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+        <option value="0" {% if editor.weekdays == 0 %}selected{% endif %}>Every N hours</option>
+      </select>
+    </div>
+    <div class="schedule-at-time">
+      <label for="schedule-time-{{ editor.id }}">Time (UTC)</label>
+      <input id="schedule-time-{{ editor.id }}" name="time" type="time" value="{{ editor.time }}">
+    </div>
+    <div class="schedule-by-hours">
+      <label for="schedule-hours-{{ editor.id }}">Hours between posts</label>
+      <input id="schedule-hours-{{ editor.id }}" name="hours" value="{{ editor.hours }}" inputmode="numeric" maxlength="5" autocomplete="off">
+    </div>
+  </div>
+  <label for="schedule-prompt-{{ editor.id }}">Prompt</label>
+  <textarea id="schedule-prompt-{{ editor.id }}" name="prompt" rows="4" maxlength="3000" required>{{ editor.prompt }}</textarea>
+  <label class="check"><input type="checkbox" name="enabled" value="1" {% if editor.enabled %}checked{% endif %}> Run on schedule</label>
+{% endmacro %}
+{% block content %}
+<header class="page-head">
+  <h1>Channels &amp; updates</h1>
+  <p>Choose where the bot answers mentions and where it posts recurring updates.</p>
+</header>
+<div class="prompt-layout delivery-layout">
+  <section class="panel" id="channel-settings" aria-labelledby="channel-heading">
+    <header class="panel-head"><div><h2 id="channel-heading">Channels</h2><p>Mention replies can be enabled or disabled for each channel.</p></div></header>
+    {% for channel in channels %}
+    <article class="connection">
+      <div class="connection-head">
+        <div>
+          <h3 class="group-name">{{ channel.name }}</h3>
+          <p>Channel <code>{{ channel.channel }}</code><br>Server <code>{{ channel.guild }}</code></p>
+        </div>
+        <form method="post" action="/channels">
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <input type="hidden" name="guild" value="{{ channel.guild }}">
+          <input type="hidden" name="channel" value="{{ channel.channel }}">
+          <input type="hidden" name="replies" value="{% if channel.replies %}0{% else %}1{% endif %}">
+          <button name="action" value="toggle" aria-label="{% if channel.replies %}Disable{% else %}Enable{% endif %} replies in {{ channel.name }}">{% if channel.replies %}Disable replies{% else %}Enable replies{% endif %}</button>
+        </form>
+      </div>
+      <p class="delivery-state">{% if channel.replies %}<span class="dm-allowed">Replies on</span>{% else %}Replies off{% endif %}{% if !channel.dashboard %} · From deployment{% endif %}</p>
+      {% if channel.dashboard %}
+      <details class="remove">
+        <summary>Manage channel</summary>
+        <form method="post" action="/channels">
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <input type="hidden" name="guild" value="{{ channel.guild }}">
+          <input type="hidden" name="channel" value="{{ channel.channel }}">
+          <button class="danger" name="action" value="remove" aria-label="Remove channel {{ channel.name }}">Remove channel</button>
+        </form>
+      </details>
+      {% endif %}
+    </article>
+    {% endfor %}
+    <details class="connection delivery-add" {% if channels.is_empty() %}open{% endif %}>
+      <summary>Add a channel</summary>
+      <form class="form-section group-edit" method="post" action="/channels">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <label for="channel-name">Channel label <small>(optional)</small></label>
+        <input id="channel-name" name="label" maxlength="80" autocomplete="off">
+        <label for="guild-id">Discord server ID</label>
+        <input id="guild-id" name="guild" inputmode="numeric" pattern="[0-9]+" maxlength="20" required aria-describedby="discord-ids">
+        <label for="channel-id">Discord channel ID</label>
+        <input id="channel-id" name="channel" inputmode="numeric" pattern="[0-9]+" maxlength="20" required aria-describedby="discord-ids">
+        <small id="discord-ids">Enable Discord Developer Mode to copy server and channel IDs.</small>
+        <label class="check"><input type="checkbox" name="replies" value="1" checked> Reply when directly mentioned</label>
+        <button class="primary" name="action" value="add">Add channel</button>
+      </form>
+    </details>
+  </section>
+  <section class="panel" id="scheduled-updates" aria-labelledby="schedules-heading">
+    <header class="panel-head"><div><h2 id="schedules-heading">Scheduled updates</h2><p>Post generated updates to a saved channel.</p></div></header>
+    {% for schedule in schedules %}
+    <article class="connection">
+      <details {% if schedule.editor.open %}open{% endif %}>
+        <summary>
+          <span class="group-name">{{ schedule.name }}</span>
+          <span class="schedule-meta">
+            <span>{{ schedule.target_name }} · {{ schedule.timing }}</span>
+            <span>{% if let Some(next) = schedule.next %}Next run {{ next }}{% else %}Paused{% endif %}{% if let Some(last) = schedule.last %} · {{ last }}{% endif %}</span>
+          </span>
+        </summary>
+        <form class="form-section group-edit" method="post" action="/schedules">
+          {% call schedule_fields(schedule.editor) %}
+          <button name="action" value="save">Save schedule</button>
+        </form>
+        <details class="remove group-remove">
+          <summary>Remove schedule</summary>
+          <form method="post" action="/schedules">
+            <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+            <input type="hidden" name="id" value="{{ schedule.editor.id }}">
+            <input type="hidden" name="revision" value="{{ schedule.editor.revision }}">
+            <button class="danger" name="action" value="remove">Remove {{ schedule.name }}</button>
+          </form>
+        </details>
+      </details>
+      {% if let Some(failure) = schedule.failure %}<p class="warn-text">{{ failure }}</p>{% endif %}
+    </article>
+    {% endfor %}
+    {% if channels.is_empty() %}
+    <p class="empty">Add a channel before creating an update.</p>
+    {% else %}
+    <details class="connection delivery-add" {% if schedules.is_empty() || new_schedule.open %}open{% endif %}>
+      <summary>Create an update</summary>
+      <form class="form-section group-edit" method="post" action="/schedules">
+        {% call schedule_fields(new_schedule) %}
+        <button class="primary" name="action" value="save">Create schedule</button>
+      </form>
+    </details>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

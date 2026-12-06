@@ -1,0 +1,81 @@
+{% extends "layout.html" %}
+{% block content %}
+<header class="page-head">
+  <h1>System prompt</h1>
+  <p>Draft, test, and publish instructions for new Discord replies.</p>
+</header>
+<div class="prompt-layout">
+  <div class="prompt-work">
+    <section class="panel" aria-labelledby="editor-heading">
+      <header class="panel-head">
+        <div><h2 id="editor-heading">Prompt editor</h2>
+          <p>{% if let Some(draft) = prompts.draft %}Editing draft v{{ draft.id }}{% else %}Editing from active v{{ prompts.active.id }}{% endif %}</p>
+        </div>
+      </header>
+      <form class="form-section" method="post" action="/prompts">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="version" value="{{ editor_version }}">
+        <label for="body">Instructions</label>
+        <textarea id="body" name="body" rows="9" maxlength="12000" aria-describedby="group-reference" required>{{ editor }}</textarea>
+        <small id="group-reference">Use <code>&#123;&#123;discord_groups&#125;&#125;</code> to insert the requester’s verified group names.</small>
+        <button class="primary" name="action" value="save">Save draft</button>
+      </form>
+    </section>
+    <section class="panel" aria-labelledby="preview-heading">
+      <header class="panel-head"><div><h2 id="preview-heading">Test draft</h2><p>Tests use tools enabled for everyone. The answer appears here.</p></div></header>
+      {% if let Some(draft) = prompts.draft %}
+      <form class="form-section" method="post" action="/prompts">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="version" value="{{ draft.id }}">
+        <label for="input">Sample mention</label>
+        <textarea id="input" name="input" rows="3" maxlength="2000" required></textarea>
+        <button class="primary" name="action" value="test" data-pending="Testing draft…">Test v{{ draft.id }}</button>
+        <span class="sr-only" role="status"></span>
+      </form>
+      {% else %}
+      <p class="empty">Save a draft to test it.</p>
+      {% endif %}
+      {% if let Some(preview) = preview %}
+      <div class="preview"><h3>Test answer</h3><div>{{ preview }}</div></div>
+      {% endif %}
+    </section>
+  </div>
+  <section class="panel revisions" aria-labelledby="versions-heading">
+    <header class="panel-head"><h2 id="versions-heading">Published versions</h2></header>
+    <div class="release">
+      <div class="release-line"><strong>v{{ prompts.active.id }}</strong><span class="status good">Active</span></div>
+      {% if let Some(draft) = prompts.draft %}
+      <form method="post" action="/prompts">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="version" value="{{ draft.id }}">
+        <button name="action" value="publish">Publish v{{ draft.id }}</button>
+      </form>
+      <details><summary>View active prompt</summary><p class="version-content">{{ prompts.active.body }}</p></details>
+      {% endif %}
+    </div>
+    {% if prompts.history.is_empty() %}
+    <p class="empty">Previous releases appear here after you publish a new version.</p>
+    {% else %}
+    <ul class="versions">
+      {% for version in prompts.history %}
+      <li>
+        <details>
+          <summary>v{{ version.id }}</summary>
+          <div class="version-actions">
+            <small>Published {{ version.published }} UTC</small>
+            <p class="version-content">{{ version.body }}</p>
+            <form method="post" action="/prompts">
+              <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+              <input type="hidden" name="version" value="{{ version.id }}">
+              <input type="hidden" name="active" value="{{ prompts.active.id }}">
+              <button name="action" value="rollback" aria-label="Restore version {{ version.id }}">Restore</button>
+            </form>
+          </div>
+        </details>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

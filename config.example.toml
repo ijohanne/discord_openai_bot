@@ -1,0 +1,38 @@
+admin_bind = "127.0.0.1:3030"
+# admin_public_url = "https://bot.example.invalid/" # Set automatically by the NixOS nginx helper with TLS.
+database = "discord-ai.sqlite"
+# database_backend = "postgres" # Read the connection URL from the DATABASE_URL credential.
+# legacy_oauth_dir = "discord-ai.oauth" # Optional location of old OAuth files to import.
+model = "gpt-6-luna"
+
+# Optional initial channels. The dashboard can add channels and toggle replies.
+[[channels]]
+guild_id = "111111111111111111"
+channel_id = "222222222222222222"
+label = "#bot-test"
+
+# Optional deployment policy for a particular MCP URL. You can add URLs in the dashboard.
+# [mcp.directory]
+# url = "https://lookup.example.invalid/mcp"
+# credential = "MCP_LOOKUP_TOKEN" # Optional provisioned bearer token.
+#
+# [mcp.directory.tools.lookup_member]
+# fixed_arguments = { directory = "public" }
+# result_fields = { name = "/name", membership_status = "/membership/status" }
+#
+# Tools that may write require a Discord group grant in the dashboard.
+# [mcp.directory.tools.update_member]
+# write = true # Require a group grant regardless of the advertised readOnlyHint.
+#
+# [limits]
+# timeout_seconds = 45
+# max_tool_calls = 4
+# max_tool_result_bytes = 4096
+# max_output_tokens = 1024
+# max_reply_chars = 1800
+# max_concurrent = 4
+#
+# [prices."another-model"]
+# input_per_million = 1.00
+# cached_input_per_million = 0.10
+# output_per_million = 4.00

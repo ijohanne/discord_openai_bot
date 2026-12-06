@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ chrome.page }} · Discord AI Bot</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="shell">
+    <aside class="rail">
+      <a class="brand" href="/">Discord AI Bot</a>
+      <nav aria-label="Administration">
+        <a href="/" {% if chrome.page == "Usage" %}aria-current="page"{% endif %}>Usage</a>
+        <a href="/channels" {% if chrome.page == "Channels & updates" %}aria-current="page"{% endif %}>Channels &amp; updates</a>
+        <a href="/mcp" {% if chrome.page == "MCP connections" %}aria-current="page"{% endif %}>MCP connections</a>
+        <a href="/groups" {% if chrome.page == "Discord groups" %}aria-current="page"{% endif %}>Discord groups</a>
+        <a href="/prompts" {% if chrome.page == "System prompt" %}aria-current="page"{% endif %}>System prompt</a>
+      </nav>
+      <div class="gateway">
+        <span>Discord gateway</span>
+        <strong class="status {{ chrome.gateway_class }}">{{ chrome.gateway }}</strong>
+      </div>
+    </aside>
+    <main id="main">
+      {% if let Some(notice) = chrome.notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+      {% if let Some(problem) = chrome.problem %}<p class="notice problem" role="alert">{{ problem }}</p>{% endif %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</body>
+</html>

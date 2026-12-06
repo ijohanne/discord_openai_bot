@@ -1,0 +1,120 @@
+{% extends "layout.html" %}
+{% block content %}
+<header class="page-head usage-head">
+  <div>
+    <h1>Usage</h1>
+    <p>Discord replies and Responses API consumption.</p>
+  </div>
+</header>
+<dl class="metrics" aria-label="Activity for the selected period">
+  <div><dt>Replies</dt><dd>{{ self.tokens(stats.replies) }}</dd></div>
+  <div><dt>Failures</dt><dd {% if stats.failures > 0 %}class="warn-text"{% endif %}>{{ self.tokens(stats.failures) }}</dd></div>
+  <div><dt>In progress</dt><dd>{{ self.tokens(stats.running) }}</dd></div>
+  <div><dt>Prompt tests</dt><dd>{{ self.tokens(stats.previews) }}</dd></div>
+</dl>
+<section class="panel" aria-labelledby="token-heading">
+  <header class="panel-head chart-head">
+    <div><h2 id="token-heading">Daily token usage</h2><p>{{ start }} to {{ end }} · UTC</p></div>
+    <dl class="legend">
+      <div class="input"><dt>Input</dt><dd>{{ total_input }}</dd></div>
+      <div class="output"><dt>Output</dt><dd>{{ total_output }}</dd></div>
+    </dl>
+  <nav class="ranges" aria-label="Usage time range">
+    <a href="/?days=7" {% if days == 7 %}aria-current="page"{% endif %}>7 days</a>
+    <a href="/?days=30" {% if days == 30 %}aria-current="page"{% endif %}>30 days</a>
+  </nav>
+  </header>
+  <div class="chart-scroll">
+    <div class="chart {% if days == 30 %}long-range{% endif %}" aria-hidden="true">
+      <div class="grid" aria-hidden="true">
+        {% for tick in axes %}<div class="tick"><span>{{ tick }}</span></div>{% endfor %}
+      </div>
+      <div class="bars">
+        {% for bar in bars %}
+        <div class="day" title="{{ bar.day }} · Input {{ bar.input }} · Output {{ bar.output }}">
+          <div class="stack">
+            <span class="bar input" style="--height: {{ bar.input_height }}%"></span>
+            <span class="bar output" style="--height: {{ bar.output_height }}%"></span>
+          </div>
+          <time datetime="{{ bar.day }}">{% if bar.show_label %}{{ bar.label }}{% endif %}</time>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+  <details class="chart-details">
+    <summary>View daily token counts</summary>
+    <div class="table-wrap">
+      <table>
+        <caption class="sr-only">Daily input and output tokens in UTC</caption>
+        <thead><tr><th scope="col">Date</th><th scope="col" class="numeric">Input tokens</th><th scope="col" class="numeric">Output tokens</th></tr></thead>
+        <tbody>
+        {% for bar in bars %}<tr><th scope="row"><time datetime="{{ bar.day }}">{{ bar.day }}</time></th><td class="numeric">{{ bar.input }}</td><td class="numeric">{{ bar.output }}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+<div class="usage-columns">
+  <section class="panel" aria-labelledby="models-heading">
+    <header class="panel-head"><div><h2 id="models-heading">Usage by model</h2><p>Includes tool round trips, scheduled updates, and prompt tests.</p></div></header>
+    {% if stats.models.is_empty() %}
+      <p class="empty">Model totals appear after the first API call reports usage.</p>
+    {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Model</th><th scope="col" class="numeric">Input</th><th scope="col" class="numeric">Output</th><th scope="col" class="numeric">Est. cost</th></tr></thead>
+        <tbody>
+        {% for model in stats.models %}
+        <tr>
+          <th scope="row"><code>{{ model.model }}</code></th>
+          <td class="numeric">{{ self.tokens(model.input) }}</td>
+          <td class="numeric">{{ self.tokens(model.output) }}</td>
+          <td class="numeric">{% if let Some(cost) = model.cost %}{{ self.cost(cost) }}{% if model.unpriced > 0 %} <small>partial</small>{% endif %}{% else %}<small>Unavailable</small>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="panel-note">Estimated token charges in USD.</p>
+    {% endif %}
+  </section>
+  <section class="panel" aria-labelledby="channels-heading">
+    <header class="panel-head"><h2 id="channels-heading">Mention reply channels</h2><a href="/channels">Manage channels</a></header>
+    {% if channels.is_empty() %}
+      <p class="empty">Enable replies for a channel in Channels &amp; updates.</p>
+    {% else %}
+    <ul class="channel-list">
+      {% for channel in channels %}
+      <li><strong>{% if channel.label.is_empty() %}Channel{% else %}{{ channel.label }}{% endif %}</strong>
+        <span>Channel <code>{{ channel.channel }}</code></span>
+        <span>Guild <code>{{ channel.guild }}</code></span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+</div>
+<section class="panel activity" aria-labelledby="attempts-heading">
+  <header class="panel-head"><div><h2 id="attempts-heading">Recent activity</h2><p>Up to 20 attempts in the selected range.</p></div></header>
+  {% if stats.recent.is_empty() %}
+    <p class="empty">Send a direct mention in an allowed channel or run a prompt test to see activity.</p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">Started (UTC)</th><th scope="col">Source</th><th scope="col">Outcome</th><th scope="col">Prompt</th></tr></thead>
+      <tbody>
+        {% for item in stats.recent %}
+        <tr><td class="timing">{{ item.time }}</td><td>{{ item.kind }}</td>
+          <td>{% if item.status == "failed" %}<span class="warn-text">Failed</span>{% else if item.status == "completed" %}<span class="done-text">Completed</span>{% else %}<span>In progress</span>{% endif %}
+            {% if let Some(failure) = item.failure %}<small class="failure">{{ failure }}</small>{% endif %}
+          </td>
+          <td>v{{ item.prompt_version }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

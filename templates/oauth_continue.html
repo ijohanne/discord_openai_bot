@@ -1,0 +1,8 @@
+{% extends "layout.html" %}
+{% block content %}
+<header class="page-head">
+  <h1>Continue to your provider</h1>
+  <p>Sign in at <strong>{{ provider }}</strong> to authorize this MCP connection.</p>
+</header>
+<p><a id="oauth-sign-in" href="{{ url }}">Continue to sign-in</a></p>
+{% endblock %}

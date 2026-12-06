@@ -1,0 +1,154 @@
+# Discord AI Bot
+
+A self-hosted Rust service that answers direct bot mentions and authorized DMs and posts scheduled updates in Discord. It uses the OpenAI Responses API and calls MCP tools according to dashboard permissions. The authenticated dashboard and bot ship in one binary and support SQLite and PostgreSQL.
+
+## Run locally
+
+Use an existing Discord application and invite its bot with **View Channel** and **Send Messages** in the intended channels. Leave Discord's privileged Message Content intent disabled. Discord makes the content of direct mentions and DMs available to the bot. Answers are ordinary messages so the bot can operate with Read Message History disabled. For threads, grant **Send Messages in Threads**. [Discord gateway documentation](https://docs.discord.com/developers/events/gateway#message-content-intent) · [Discord message permissions](https://docs.discord.com/developers/resources/message#create-message)
+
+From a Git checkout on macOS or Linux, enter the development shell. The flake pins the 26.05 Darwin branch for Intel Macs and 26.11 for the other supported systems.
+
+```fish
+nix develop
+cp -n .env.example .env
+chmod 600 .env
+# Fill in the three required entries in .env.
+cargo run --locked
+```
+
+Open [the local dashboard](http://127.0.0.1:3030) and sign in as `admin` with `ADMIN_PASSWORD`. SQLite is the default. To run the packaged build from the dev shell, use `nix run .`. Use `nix flake check` to build the locked package and run its tests.
+
+## Secrets
+
+- **Local development.** Inside `nix develop`, the app loads the gitignored `.env` file as dotenv data. It never sources that file as shell code or prints values. Copy the placeholders in `.env.example`. Exported development variables take precedence. Run the flake from a Git checkout using `.`; an explicit `path:` flake reference can import local files into the Nix store.
+- **NixOS deployment.** The module accepts decrypted runtime file paths from sops-nix and passes them to the service with systemd `LoadCredential`. The app reads the credential files at startup. Production never loads `.env` or uses secret environment variables. Keep plaintext out of Nix expressions, TOML settings, service arguments, and the repository. The dashboard renders credential names and never their contents.
+
+Use the same names in both modes. `OPENAI_API_KEY` is a project API key, `DISCORD_BOT_TOKEN` comes from the existing Discord application, and `ADMIN_PASSWORD` should be a unique, strong password. An endpoint that uses a provisioned bearer token gets its own optional `MCP_…` name in the config.
+
+Browser OAuth requires `OAUTH_ENCRYPTION_KEY`, a base64-encoded random 32-byte key. The app encrypts OAuth access and refresh tokens with AES-256-GCM in the selected database. Database dumps carry the encrypted records, so keep a recoverable copy of the key separately in your secret store. Existing private OAuth files are imported and removed after encryption succeeds. Set `legacy_oauth_dir` if those files live outside the original SQLite file’s `.oauth` directory.
+
+## NixOS
+
+Import `discord-ai-bot.nixosModules.default` and the sops-nix NixOS module in the host's flake. Reference sops-managed secrets by path. The source secrets can use the default root owner because systemd loads them on behalf of the service. [sops-nix documentation](https://github.com/Mic92/sops-nix)
+
+```nix
+{ config, ... }:
+{
+  sops.secrets = {
+    OPENAI_API_KEY.restartUnits = [ "discord-ai-bot.service" ];
+    DISCORD_BOT_TOKEN.restartUnits = [ "discord-ai-bot.service" ];
+    ADMIN_PASSWORD.restartUnits = [ "discord-ai-bot.service" ];
+  };
+
+  services.discord-ai-bot = {
+    enable = true;
+    nginxHelper = {
+      enable = true;
+      domain = "bot.example.org";
+      openFirewall = true;
+    };
+    credentialFiles = {
+      inherit (builtins.mapAttrs (_: secret: secret.path) config.sops.secrets)
+        OPENAI_API_KEY DISCORD_BOT_TOKEN ADMIN_PASSWORD;
+    };
+    settings = {
+      channels = [{
+        guild_id = "111111111111111111";
+        channel_id = "222222222222222222";
+        label = "#bot-test";
+      }];
+      mcp.directory = {
+        url = "https://lookup.example.invalid/mcp";
+        tools.lookup_member = {
+          fixed_arguments.directory = "public";
+          result_fields = { name = "/name"; status = "/membership/status"; };
+        };
+      };
+    };
+  };
+
+  security.acme = {
+    acceptTerms = true;
+    defaults.email = "operator@example.org";
+  };
+}
+```
+
+Point the dashboard DNS name at the nginx host and make ports 80 and 443 reachable for ACME and HTTPS. The helper redirects HTTP to HTTPS, keeps the bot HTTP listener on loopback, and sets the OAuth public origin automatically. For an existing NixOS-managed certificate, set `nginxHelper.enableACME = false` and `nginxHelper.useACMEHost` to its certificate name. An existing TLS terminator can also use the HTTP virtual host with ACME disabled and an explicit HTTPS `settings.admin_public_url`. Omit the helper to use the loopback dashboard through an SSH tunnel. The app requires dashboard authentication for the OAuth callback and all controls.
+
+The service stores its default SQLite database in the systemd state directory at `/var/lib/discord-ai-bot`. Basic authentication and a per-process CSRF token protect state-changing forms. Back up SQLite with SQLite’s backup command. From the host configuration checkout, stage changes with `nixos-rebuild test --flake .#HOST` on the intended NixOS host.
+
+### PostgreSQL and backups
+
+Set `database_backend = "postgres"` and supply `DATABASE_URL` as a runtime credential. Use a database dedicated to the bot. For a database over TCP, set `sslmode=verify-full` in the URL. A local PostgreSQL instance can use peer authentication over its Unix socket, with the service and database role both named `discord-ai-bot`.
+
+```nix
+{ config, ... }:
+{
+  services.postgresql = {
+    enable = true;
+    ensureDatabases = [ "discord-ai-bot" ];
+    ensureUsers = [{ name = "discord-ai-bot"; ensureDBOwnership = true; }];
+  };
+  services.postgresqlBackup = {
+    enable = true;
+    databases = [ "discord-ai-bot" ];
+  };
+  sops.secrets = {
+    "discord-ai-bot/database-url".restartUnits = [ "discord-ai-bot.service" ];
+    "discord-ai-bot/oauth-encryption-key".restartUnits = [ "discord-ai-bot.service" ];
+  };
+  services.discord-ai-bot = {
+    settings.database_backend = "postgres";
+    credentialFiles = {
+      DATABASE_URL = config.sops.secrets."discord-ai-bot/database-url".path;
+      OAUTH_ENCRYPTION_KEY = config.sops.secrets."discord-ai-bot/oauth-encryption-key".path;
+    };
+  };
+}
+```
+
+For peer authentication the URL can use `postgresql:///discord-ai-bot?host=/run/postgresql&user=discord-ai-bot`. Include the resulting database dump in the host’s off-site backup job. Restore the dump and supply the matching `OAUTH_ENCRYPTION_KEY` before starting the bot. The dump includes channels, groups, schedules, prompt revisions, usage, and encrypted sign-ins. [PostgreSQL dump and restore](https://www.postgresql.org/docs/current/backup-dump.html)
+
+To move an existing bot, first configure the key and start the SQLite version once to migrate any old OAuth files. Stop the bot and make a SQLite snapshot with `sqlite3 discord-ai.sqlite '.backup bot-snapshot.sqlite'`. With a PostgreSQL connection available and the destination service stopped, use the same key and run `nix run . -- --config postgres.toml --import-sqlite bot-snapshot.sqlite` from the dev shell. The import reads the snapshot and requires a fresh PostgreSQL database. Start the bot on PostgreSQL after the import finishes.
+
+## Configure an MCP lookup
+
+1. Open **MCP connections** and add a name and a Streamable HTTP URL. Choose **Browser OAuth** for protected servers or **None** for public servers.
+2. Select **Authorize in browser** and sign in with the provider. Then select **Test connection** and enable the read-only tools the bot should use. The bot checks the allowlist again on every lookup.
+3. For servers that require a pre-registered public client, enter its client ID under **OAuth options**. The app uses the provider’s advertised scopes unless you enter a narrower scope set. Select an account or grant with read access to the intended dataset.
+
+The default OAuth callback is `http://127.0.0.1:3030/mcp/oauth/callback`. For remote browser access behind an HTTPS reverse proxy, set `admin_public_url` to the dashboard's public origin. The app publishes a client metadata document at `/mcp/oauth/client.json` for providers that support URL-based client registration. That specific route must be readable by the provider for this registration method. Providers can also use dynamic registration, or accept a pre-registered public client. The callback and controls require dashboard authentication. [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+
+A deployment can add a tool policy under `mcp` for the exact URL, including `fixed_arguments` and `result_fields`. That policy applies to browser-authorized connections too. Use individual JSON Pointers from `structuredContent` when excluding fields. A deployment may additionally provision a scoped bearer `credential` and add it through **Use an endpoint from the deployment configuration**. Use `require_read_only_hint = false` only with a reviewed deployment policy for older servers that omit annotations. Set `write = true` on an individual tool policy to require a group grant regardless of its advertised annotation.
+
+The bot supports MCP Streamable HTTP revisions 2025-03-26 through 2025-11-25 for tool calls, including JSON and SSE replies. Use HTTPS for remote endpoints. For local testing, the app also accepts HTTP on a loopback MCP endpoint. [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+
+## Discord groups and tool access
+
+1. In **Discord groups**, create a group, such as `point-editors`, and paste its members’ Discord user IDs. Enable **Allow members to DM the bot** if the group should be able to start one-to-one conversations. Guild messages still require a direct mention in an allowed channel.
+2. In **MCP connections**, test the server and choose **Grant to group** beside the exact tool, then select the group. A tool with a write-capable or missing read-only annotation requires a group grant by default. Write access also requires a provider credential with the corresponding permission. For a tool reserved for specific groups, leave **Enable for everyone** off.
+3. Use `{{discord_groups}}` in the system prompt to insert the requester’s verified group names as a JSON list. For example, “For members of point-editors, use the points tool when explicitly asked to change points.” Rust independently checks membership and the saved grant before calling a group-only tool. Administrators can revoke a grant or update the roster from the dashboard.
+
+## Channels and scheduled updates
+
+- In **Channels & updates**, add each channel using its Discord server and channel IDs. Use Discord Developer Mode to copy IDs. Set **Enable replies** or **Disable replies** on each channel. Replies still require a direct mention of the bot. To allow mentions in a thread, add the thread ID explicitly. Channels from the deployment configuration start with replies enabled, and dashboard toggles apply immediately and persist in the database.
+- Create an update with a prompt, target channel, and repeat interval. Choose a UTC time for daily, weekday, or weekly posts, or select **Every N hours**. Hourly intervals start one interval after enabling and keep their timing when you edit the prompt or target. Clear **Run on schedule** and save to pause an update. You can schedule posts in channels with mention replies disabled.
+- An update uses its own prompt, the active system prompt, and the read-only MCP tools enabled for everyone. The bot verifies that the target belongs to the saved server and posts with mentions suppressed. The latest outcome is shown on the schedule, and **Usage** records the active prompt version and API token usage.
+- The scheduler can pick up an update within ten minutes of its scheduled time after a restart. Older occurrences are skipped, and the database records each scheduled time once.
+
+## Usage and prompts
+
+The dashboard counts Discord replies and failures and shows daily input and output tokens for 7 or 30 UTC days. It groups usage by the model returned by the API and includes actual reported usage from tool round trips, scheduled updates, failed attempts with reported usage, and dashboard prompt tests. The cost column estimates token charges from the rates in the configuration, including cached input where reported. Models without a rate show unavailable estimates. Estimates exclude other billing adjustments and fees. [GPT-6 Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+A draft becomes a separate revision when saved. Test it with a sample mention in **System prompt**. Tests use an empty group list and may call tools enabled for everyone. Answers appear in the authenticated dashboard. Publish the saved draft to activate it, or restore a previously published version from the same page. Each attempt references the exact version it used. An in-progress reply keeps the version it started with.
+
+The app persists Discord message IDs for deduplication, attempt status and timings, prompt version IDs, and API usage. It keeps mention text, preview input, MCP results, and answer text in memory only. API calls use `store: false`, and the bot sends accumulated tool context only within the current turn. On restart, interrupted attempts are recorded as failures. Those Discord message IDs stay claimed to avoid duplicate replies, including after an ambiguous delivery. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
+
+## First deployment check
+
+- Start the NixOS unit and confirm **Connected** and the intended guild/channel pair in the dashboard.
+- Ask about a known live record in an allowed test channel. Confirm one reply grounded in the scoped source and one new Discord attempt with the active prompt version. The model totals should include both Responses API calls when one tool is used.
+- Send a mention outside the channel allowlist and confirm the bot stays silent and no attempt appears. Check the same for an ordinary message, a bot message, and a reply that only auto-pings the bot.
+- Save and test a draft, publish it, then restore the previous version. Verify the preview appears only on the dashboard and subsequent Discord attempts reference the restored version.
+- Inspect the unit and journal for credential names and runtime file paths only. For a staging secret leak test, use disposable canaries and search the service's build closure and logs without printing matches. Provision real credentials after the check.

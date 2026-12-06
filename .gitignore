@@ -1,0 +1,14 @@
+/target/
+/result
+/result-*
+/.env
+/.env.*
+!/.env.example
+/config.toml
+/*.sqlite
+/*.sqlite-*
+/*.oauth/
+/.impeccable/mocks/
+/.impeccable/config.local.json
+/.impeccable/review/
+/.impeccable/questions/

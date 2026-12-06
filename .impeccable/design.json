@@ -1,0 +1,370 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-06T10:31:20.078Z",
+  "title": "Design System: Discord AI Bot",
+  "extensions": {
+    "colorMeta": {
+      "ground": {
+        "role": "neutral",
+        "displayName": "Graphite Ground",
+        "tonalRamp": [
+          "oklch(15% 0.0110 260.7)",
+          "oklch(26% 0.0110 260.7)",
+          "oklch(38% 0.0110 260.7)",
+          "oklch(49% 0.0110 260.7)",
+          "oklch(60% 0.0110 260.7)",
+          "oklch(72% 0.0110 260.7)",
+          "oklch(83% 0.0110 260.7)",
+          "oklch(95% 0.0110 260.7)"
+        ]
+      },
+      "rail": {
+        "role": "neutral",
+        "displayName": "Dark Rail",
+        "tonalRamp": [
+          "oklch(15% 0.0107 268.1)",
+          "oklch(26% 0.0107 268.1)",
+          "oklch(38% 0.0107 268.1)",
+          "oklch(49% 0.0107 268.1)",
+          "oklch(60% 0.0107 268.1)",
+          "oklch(72% 0.0107 268.1)",
+          "oklch(83% 0.0107 268.1)",
+          "oklch(95% 0.0107 268.1)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Graphite Surface",
+        "tonalRamp": [
+          "oklch(15% 0.0147 261.6)",
+          "oklch(26% 0.0147 261.6)",
+          "oklch(38% 0.0147 261.6)",
+          "oklch(49% 0.0147 261.6)",
+          "oklch(60% 0.0147 261.6)",
+          "oklch(72% 0.0147 261.6)",
+          "oklch(83% 0.0147 261.6)",
+          "oklch(95% 0.0147 261.6)"
+        ]
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "Raised Slate",
+        "tonalRamp": [
+          "oklch(15% 0.0204 260.6)",
+          "oklch(26% 0.0204 260.6)",
+          "oklch(38% 0.0204 260.6)",
+          "oklch(49% 0.0204 260.6)",
+          "oklch(60% 0.0204 260.6)",
+          "oklch(72% 0.0204 260.6)",
+          "oklch(83% 0.0204 260.6)",
+          "oklch(95% 0.0204 260.6)"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Slate Seam",
+        "tonalRamp": [
+          "oklch(15% 0.0235 258.4)",
+          "oklch(26% 0.0235 258.4)",
+          "oklch(38% 0.0235 258.4)",
+          "oklch(49% 0.0235 258.4)",
+          "oklch(60% 0.0235 258.4)",
+          "oklch(72% 0.0235 258.4)",
+          "oklch(83% 0.0235 258.4)",
+          "oklch(95% 0.0235 258.4)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Pale Slate",
+        "tonalRamp": [
+          "oklch(15% 0.0074 260.7)",
+          "oklch(26% 0.0074 260.7)",
+          "oklch(38% 0.0074 260.7)",
+          "oklch(49% 0.0074 260.7)",
+          "oklch(60% 0.0074 260.7)",
+          "oklch(72% 0.0074 260.7)",
+          "oklch(83% 0.0074 260.7)",
+          "oklch(95% 0.0074 260.7)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted Slate",
+        "tonalRamp": [
+          "oklch(15% 0.0242 258.4)",
+          "oklch(26% 0.0242 258.4)",
+          "oklch(38% 0.0242 258.4)",
+          "oklch(49% 0.0242 258.4)",
+          "oklch(60% 0.0242 258.4)",
+          "oklch(72% 0.0242 258.4)",
+          "oklch(83% 0.0242 258.4)",
+          "oklch(95% 0.0242 258.4)"
+        ]
+      },
+      "accent": {
+        "role": "primary",
+        "displayName": "Pale Mint",
+        "tonalRamp": [
+          "oklch(15% 0.0812 173.1)",
+          "oklch(26% 0.0812 173.1)",
+          "oklch(38% 0.0812 173.1)",
+          "oklch(49% 0.0812 173.1)",
+          "oklch(60% 0.0812 173.1)",
+          "oklch(72% 0.0812 173.1)",
+          "oklch(83% 0.0812 173.1)",
+          "oklch(95% 0.0812 173.1)"
+        ]
+      },
+      "accent-hover": {
+        "role": "primary",
+        "displayName": "Light Mint",
+        "tonalRamp": [
+          "oklch(15% 0.0542 174.4)",
+          "oklch(26% 0.0542 174.4)",
+          "oklch(38% 0.0542 174.4)",
+          "oklch(49% 0.0542 174.4)",
+          "oklch(60% 0.0542 174.4)",
+          "oklch(72% 0.0542 174.4)",
+          "oklch(83% 0.0542 174.4)",
+          "oklch(95% 0.0542 174.4)"
+        ]
+      },
+      "input": {
+        "role": "secondary",
+        "displayName": "Chart Mint",
+        "tonalRamp": [
+          "oklch(15% 0.1108 176.9)",
+          "oklch(26% 0.1108 176.9)",
+          "oklch(38% 0.1108 176.9)",
+          "oklch(49% 0.1108 176.9)",
+          "oklch(60% 0.1108 176.9)",
+          "oklch(72% 0.1108 176.9)",
+          "oklch(83% 0.1108 176.9)",
+          "oklch(95% 0.1108 176.9)"
+        ]
+      },
+      "output": {
+        "role": "secondary",
+        "displayName": "Chart Violet",
+        "tonalRamp": [
+          "oklch(15% 0.1323 284.2)",
+          "oklch(26% 0.1323 284.2)",
+          "oklch(38% 0.1323 284.2)",
+          "oklch(49% 0.1323 284.2)",
+          "oklch(60% 0.1323 284.2)",
+          "oklch(72% 0.1323 284.2)",
+          "oklch(83% 0.1323 284.2)",
+          "oklch(95% 0.1323 284.2)"
+        ]
+      },
+      "warning": {
+        "role": "tertiary",
+        "displayName": "Amber",
+        "tonalRamp": [
+          "oklch(15% 0.0991 69.3)",
+          "oklch(26% 0.0991 69.3)",
+          "oklch(38% 0.0991 69.3)",
+          "oklch(49% 0.0991 69.3)",
+          "oklch(60% 0.0991 69.3)",
+          "oklch(72% 0.0991 69.3)",
+          "oklch(83% 0.0991 69.3)",
+          "oklch(95% 0.0991 69.3)"
+        ]
+      },
+      "danger": {
+        "role": "tertiary",
+        "displayName": "Rose",
+        "tonalRamp": [
+          "oklch(15% 0.0992 17.1)",
+          "oklch(26% 0.0992 17.1)",
+          "oklch(38% 0.0992 17.1)",
+          "oklch(49% 0.0992 17.1)",
+          "oklch(60% 0.0992 17.1)",
+          "oklch(72% 0.0992 17.1)",
+          "oklch(83% 0.0992 17.1)",
+          "oklch(95% 0.0992 17.1)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Page titles."
+      },
+      "display-compact": {
+        "displayName": "Compact Display",
+        "purpose": "Page titles at 24rem and below."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Panel headings."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Headings within sections."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "General copy and field contents."
+      },
+      "label": {
+        "displayName": "Form Label",
+        "purpose": "Visible labels above form controls."
+      },
+      "control": {
+        "displayName": "Button Label",
+        "purpose": "Text on buttons."
+      },
+      "status": {
+        "displayName": "Status Label",
+        "purpose": "A state word beside a colored dot."
+      },
+      "metric": {
+        "displayName": "Metric Total",
+        "purpose": "Tabular totals in the activity strip."
+      },
+      "mono": {
+        "displayName": "Monospace",
+        "purpose": "Identifiers and activity timestamps, with smaller sizes for chart axes."
+      }
+    },
+    "shadows": [
+      {
+        "name": "current-route",
+        "value": "inset 2px 0 var(--accent)",
+        "purpose": "Left indicator on the current administration link in the rail."
+      },
+      {
+        "name": "current-route-mobile",
+        "value": "inset 0 -2px var(--accent)",
+        "purpose": "Bottom indicator on the current administration link at 43rem and below."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "stacked-panels",
+        "value": "62rem"
+      },
+      {
+        "name": "header-navigation",
+        "value": "43rem"
+      },
+      {
+        "name": "compact-display",
+        "value": "24rem"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "A mint action that advances the current form.",
+      "html": "<button type=\"button\" class=\"ds-button\">Save draft</button>",
+      "css": ".ds-button { min-height: 2.4rem; border: 1px solid var(--accent, #9de8d1); background: var(--accent, #9de8d1); color: var(--rail, #111318); border-radius: 6px; padding: .36rem .78rem; font: 620 .84rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); cursor: pointer; }\n.ds-button:hover { border-color: var(--muted, #aab4c3); background: var(--accent-hover, #c0f1e2); }\n.ds-button:focus-visible { outline: 2px solid var(--accent, #9de8d1); outline-offset: 3px; }\n.ds-button:disabled { cursor: default; opacity: .65; }\n.ds-button[aria-disabled=\"true\"] { cursor: progress; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "A slate action for testing or managing an existing item.",
+      "html": "<button type=\"button\" class=\"ds-button\">Test connection</button>",
+      "css": ".ds-button { min-height: 2.4rem; border: 1px solid var(--line, #353d49); background: var(--raised, #232933); color: var(--ink, #edf0f5); border-radius: 6px; padding: .36rem .78rem; font: 620 .84rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); cursor: pointer; }\n.ds-button:hover { border-color: var(--muted, #aab4c3); }\n.ds-button:active { background: var(--surface, #1b1f26); }\n.ds-button:focus-visible { outline: 2px solid var(--accent, #9de8d1); outline-offset: 3px; }\n.ds-button:disabled { cursor: default; opacity: .65; }\n.ds-button[aria-disabled=\"true\"] { cursor: progress; }"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "The removal action inside the connection management disclosure.",
+      "html": "<button type=\"button\" class=\"ds-button\">Remove connection</button>",
+      "css": ".ds-button { min-height: 2.4rem; border: 1px solid var(--line, #353d49); background: var(--raised, #232933); color: var(--danger, #ffabae); border-radius: 6px; padding: .36rem .78rem; font: 620 .84rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); cursor: pointer; }\n.ds-button:hover { border-color: var(--muted, #aab4c3); }\n.ds-button:active { background: var(--surface, #1b1f26); }\n.ds-button:focus-visible { outline: 2px solid var(--accent, #9de8d1); outline-offset: 3px; }\n.ds-button:disabled { cursor: default; opacity: .65; }\n.ds-button[aria-disabled=\"true\"] { cursor: progress; }"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "A full-width text control with a visible label and workspace fill.",
+      "html": "<label class=\"ds-field-label\" for=\"ds-connection\">Connection name</label><input class=\"ds-field\" id=\"ds-connection\" placeholder=\"member-directory\">",
+      "css": ".ds-field-label { display: block; margin-bottom: .6rem; font: 590 .86rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); color: var(--ink, #edf0f5); }\n.ds-field { box-sizing: border-box; width: 100%; min-width: 0; padding: .65rem .72rem; background: var(--ground, #14171c); color: var(--ink, #edf0f5); border: 1px solid var(--line, #353d49); border-radius: 6px; caret-color: var(--accent, #9de8d1); font: .9375rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-field::placeholder { color: var(--muted, #aab4c3); }\n.ds-field:focus-visible { outline: 2px solid var(--accent, #9de8d1); outline-offset: 3px; }"
+    },
+    {
+      "name": "Administration Navigation",
+      "kind": "nav",
+      "refersTo": "nav-item",
+      "description": "The current section adds a mint inset to its raised slate fill.",
+      "html": "<nav class=\"ds-admin-nav\" aria-label=\"Administration\"><a class=\"ds-admin-link\" href=\"/\" aria-current=\"page\">Usage</a><a class=\"ds-admin-link\" href=\"/mcp\">MCP connections</a><a class=\"ds-admin-link\" href=\"/prompts\">System prompt</a></nav>",
+      "css": ".ds-admin-nav { display: grid; gap: .26rem; background: var(--rail, #111318); }\n.ds-admin-link { box-sizing: border-box; min-height: 2.65rem; display: flex; align-items: center; padding: .5rem .65rem; border-radius: 6px; color: var(--muted, #aab4c3); text-decoration: none; font: .9375rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-admin-link:hover, .ds-admin-link[aria-current] { background: var(--raised, #232933); color: var(--ink, #edf0f5); }\n.ds-admin-link[aria-current] { box-shadow: inset 2px 0 var(--accent, #9de8d1); }\n.ds-admin-link:focus-visible { outline: 2px solid var(--accent, #9de8d1); outline-offset: 3px; }\n@media (max-width: 43rem) { .ds-admin-nav { display: flex; flex-wrap: wrap; } .ds-admin-link { min-height: 2.3rem; font-size: .84rem; } .ds-admin-link[aria-current] { box-shadow: inset 0 -2px var(--accent, #9de8d1); } }"
+    },
+    {
+      "name": "Usage Range Selection",
+      "kind": "nav",
+      "refersTo": "range-control",
+      "description": "The outlined two-range control shares a slate selected state with the main navigation.",
+      "html": "<nav class=\"ds-ranges\" aria-label=\"Usage time range\"><a class=\"ds-range\" href=\"/?days=7\" aria-current=\"page\">7 days</a><a class=\"ds-range\" href=\"/?days=30\">30 days</a></nav>",
+      "css": ".ds-ranges { display: flex; width: fit-content; padding: .19rem; border: 1px solid var(--line, #353d49); border-radius: 8px; flex: none; }\n.ds-range { padding: .38rem .72rem; color: var(--muted, #aab4c3); text-decoration: none; border-radius: 5px; font: .84rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-range:hover { color: var(--ink, #edf0f5); background: var(--surface, #1b1f26); }\n.ds-range[aria-current] { color: var(--ink, #edf0f5); background: var(--raised, #232933); }\n.ds-range:focus-visible { outline: 2px solid var(--accent, #9de8d1); outline-offset: 3px; }"
+    },
+    {
+      "name": "Status Label",
+      "kind": "chip",
+      "refersTo": "status-good",
+      "description": "A colored dot repeats the state already written beside it.",
+      "html": "<span class=\"ds-status ds-good\">Active</span>",
+      "css": ".ds-status { display: inline-flex; gap: .45rem; align-items: baseline; font: 610 .84rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-status::before { content: \"\"; width: .44rem; height: .44rem; flex: none; border-radius: 50%; background: currentColor; align-self: center; }\n.ds-good { color: var(--accent, #9de8d1); } .ds-pending { color: var(--warning, #fac487); } .ds-bad { color: var(--danger, #ffabae); }"
+    },
+    {
+      "name": "Data Panel",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "A graphite container combines a compact heading, raised table header, and separated rows.",
+      "html": "<section class=\"ds-panel\" aria-label=\"Usage by model\"><header class=\"ds-panel-head\"><h2 class=\"ds-panel-title\">Usage by model</h2><p class=\"ds-panel-note\">Includes tool round trips and prompt tests.</p></header><div class=\"ds-table-wrap\"><table class=\"ds-data\"><thead><tr><th scope=\"col\">Model</th><th scope=\"col\" class=\"ds-number\">Input</th><th scope=\"col\" class=\"ds-number\">Output</th></tr></thead><tbody><tr><th scope=\"row\"><code>gpt-6-luna</code></th><td class=\"ds-number\">56,970</td><td class=\"ds-number\">19,610</td></tr></tbody></table></div></section>",
+      "css": ".ds-panel { border: 1px solid var(--line, #353d49); border-radius: var(--radius, 12px); background: var(--surface, #1b1f26); color: var(--ink, #edf0f5); min-width: 0; }\n.ds-panel-head { padding: 1.05rem 1.15rem; } .ds-panel-title { margin: 0; font: 600 1.32rem/1.2 var(--heading, \"Barlow Semi Condensed\", var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif)); letter-spacing: -.01em; }\n.ds-panel-note { margin: .28rem 0 0; color: var(--muted, #aab4c3); font: .87rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-table-wrap { overflow-x: auto; scrollbar-color: var(--line, #353d49) var(--surface, #1b1f26); }\n.ds-data { width: 100%; border-collapse: collapse; text-align: left; font: .85rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-data th, .ds-data td { padding: .62rem .85rem; border-top: 1px solid var(--line, #353d49); vertical-align: middle; }\n.ds-data :is(th,td):first-child { padding-left: 1.15rem; } .ds-data :is(th,td):last-child { padding-right: 1.15rem; }\n.ds-data thead { background: var(--raised, #232933); color: var(--muted, #aab4c3); } .ds-data thead th { font-weight: 610; white-space: nowrap; } .ds-data tbody th { font-weight: 550; }\n.ds-data code { font: .79rem var(--mono, ui-monospace, \"SF Mono\", Consolas, monospace); } .ds-number { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }\n@media (max-width: 43rem) { .ds-panel-head { padding-inline: .9rem; } }"
+    },
+    {
+      "name": "Token History",
+      "kind": "custom",
+      "refersTo": "chart-bar-input",
+      "description": "Paired mint and violet bars compare the day's input and output on a shared scale.",
+      "html": "<section class=\"ds-chart-panel\" aria-label=\"Daily token usage\"><header class=\"ds-chart-head\"><h2 class=\"ds-chart-title\">Daily token usage</h2><dl class=\"ds-legend\"><div class=\"ds-input\"><dt>Input</dt><dd>18,200</dd></div><div class=\"ds-output\"><dt>Output</dt><dd>6,000</dd></div></dl></header><div class=\"ds-chart-scroll\"><div class=\"ds-chart\" role=\"img\" aria-label=\"Input and output tokens. November 30: 9,000 input and 2,800 output. December 1: 9,200 input and 3,200 output.\"><div class=\"ds-grid\"><div class=\"ds-tick\"><span>12,000</span></div><div class=\"ds-tick\"><span>9,000</span></div><div class=\"ds-tick\"><span>6,000</span></div><div class=\"ds-tick\"><span>3,000</span></div><div class=\"ds-tick\"><span>0</span></div></div><div class=\"ds-bars\"><div class=\"ds-day\"><div class=\"ds-stack\"><span class=\"ds-bar ds-input\" style=\"--height: 75%\"></span><span class=\"ds-bar ds-output\" style=\"--height: 23.33%\"></span></div><time datetime=\"2026-11-30\">11/30</time></div><div class=\"ds-day\"><div class=\"ds-stack\"><span class=\"ds-bar ds-input\" style=\"--height: 76.67%\"></span><span class=\"ds-bar ds-output\" style=\"--height: 26.67%\"></span></div><time datetime=\"2026-12-01\">12/01</time></div></div></div></div></section>",
+      "css": ".ds-chart-panel { border: 1px solid var(--line, #353d49); border-radius: var(--radius, 12px); background: var(--surface, #1b1f26); color: var(--ink, #edf0f5); min-width: 0; font: .9375rem/1.5 var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif); }\n.ds-chart-head { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: center; gap: 1.45rem; padding: 1.05rem 1.15rem; } .ds-chart-title { margin: 0; font: 600 1.32rem/1.2 var(--heading, \"Barlow Semi Condensed\", var(--sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif)); letter-spacing: -.01em; }\n.ds-legend { display: flex; gap: 1.35rem; margin: 0; font-variant-numeric: tabular-nums; }\n.ds-legend div { display: grid; grid-template-columns: auto auto; align-items: center; column-gap: .35rem; } .ds-legend div::before { content: \"\"; width: .48rem; height: .48rem; border-radius: 2px; grid-row: 1; grid-column: 1; }\n.ds-legend .ds-input::before, .ds-bar.ds-input { background: var(--input, #66d8bf); } .ds-legend .ds-output::before, .ds-bar.ds-output { background: var(--output, #a5a2ff); }\n.ds-legend dt { font-size: .84rem; color: var(--muted, #aab4c3); grid-row: 1; grid-column: 2; } .ds-legend dd { grid-column: 2; font-weight: 620; margin: 0; }\n.ds-chart-scroll { overflow-x: auto; padding: .8rem 1.15rem .3rem; scrollbar-color: var(--line, #353d49) var(--surface, #1b1f26); }\n.ds-chart { --plot-height: 12rem; height: calc(var(--plot-height) + 1.45rem); display: grid; grid-template: var(--plot-height) 1.45rem / max-content 1fr; min-width: 23rem; }\n.ds-grid { grid-area: 1 / 1 / 2 / 3; display: flex; flex-direction: column; justify-content: space-between; position: relative; }\n.ds-tick { display: grid; grid-template-columns: 4.65rem 1fr; align-items: center; height: 0; color: var(--muted, #aab4c3); font: .7rem var(--mono, ui-monospace, \"SF Mono\", Consolas, monospace); font-variant-numeric: tabular-nums; } .ds-tick span { transform: translateY(-50%); justify-self: end; margin-right: .55rem; } .ds-tick::after { content: \"\"; border-top: 1px solid var(--line, #353d49); align-self: start; }\n.ds-bars { grid-area: 1 / 2 / 3 / 3; display: flex; justify-content: space-around; min-width: 0; margin-left: 4.65rem; position: relative; }\n.ds-day { flex: 1; display: grid; grid-template-rows: var(--plot-height) 1.45rem; grid-template-columns: minmax(0, 1fr); min-width: 0; }\n.ds-stack { display: flex; align-items: end; justify-content: center; gap: 3px; padding-inline: 1px; } .ds-day:hover .ds-stack { background: color-mix(in srgb, var(--raised, #232933) 70%, transparent); }\n.ds-bar { height: var(--height); width: min(30%, 1.2rem); border-radius: 2px 2px 0 0; } .ds-day time { color: var(--muted, #aab4c3); font: .68rem var(--mono, ui-monospace, \"SF Mono\", Consolas, monospace); text-align: center; padding-top: .5rem; white-space: nowrap; }\n@media (max-width: 43rem) { .ds-chart-head { grid-template-columns: minmax(0, 1fr); gap: .65rem .5rem; padding-inline: .9rem; } .ds-chart-scroll { padding-inline: .7rem; } .ds-chart { --plot-height: 10rem; min-width: 0; } .ds-tick { grid-template-columns: 3.75rem 1fr; } .ds-bars { margin-left: 3.75rem; } }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Dark operations",
+    "overview": "A graphite workspace for a bot operator reading activity and making configuration changes. Light slate text and compact, condensed headings make sections easy to scan. The shared navigation and gateway status stay in the same place across the dashboard.\n\nFine dividers separate totals, tables, and form panels. Color identifies a data series, a state, or an available action. Shared spacing and aligned edges connect the denser monitoring views with the configuration screens.",
+    "keyCharacteristics": [
+      "Flat graphite layers with fine dividers.",
+      "Condensed headings and tabular figures.",
+      "Labeled states and chart series.",
+      "The same navigation and gateway status across dashboard pages."
+    ],
+    "rules": [
+      {
+        "name": "The Labeled Color Rule",
+        "body": "Pair series and status colors with text. Keep chart mint and violet paired with input and output in every range.",
+        "section": "colors"
+      },
+      {
+        "name": "The Section Heading Rule",
+        "body": "Reserve Barlow Semi Condensed for page and panel headings. Use the system sans for in-panel titles and controls.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Surface Rule",
+        "body": "Use tone and seams for panel hierarchy. Reserve the navigation inset for the current route.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do use the shared navigation and gateway state on each dashboard page.",
+      "Do align quantities to the right in tables and use tabular figures for comparable counts.",
+      "Do keep labels visible alongside state colors and chart series."
+    ],
+    "donts": [
+      "Don't use chart series colors for control states.",
+      "Don't add cast shadows to standard panels.",
+      "Don't use the heading face for form labels, table values, or navigation."
+    ]
+  }
+}
