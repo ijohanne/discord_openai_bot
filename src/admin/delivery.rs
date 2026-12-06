@@ -329,8 +329,17 @@ async fn preview_schedule(app: &App, form: &ScheduleForm) -> Result<PreviewOutpu
         .try_acquire()
         .map_err(|_| "The bot is busy. Try again shortly.")?;
     let attempt = app.db.begin_schedule_preview().await?;
+    let now = Utc::now();
     let answer = app
-        .answer(&attempt, &prompt, Requester::Scheduled(target))
+        .answer(
+            &attempt,
+            &prompt,
+            Requester::Scheduled {
+                channel: target,
+                slot: now,
+                started: now,
+            },
+        )
         .await;
     discord::finish(app, attempt.id, answer.as_ref().err().copied()).await;
     let answer = answer?;

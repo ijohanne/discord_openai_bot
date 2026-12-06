@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::config::{Endpoint, Result, Secrets, ToolPolicy, redact_json};
+use crate::config::{Endpoint, Result, Secrets, ToolPolicy, identifier, redact_json};
 
 const MAX_CONTROL_WIRE_BYTES: usize = 256 * 1024;
 const MAX_TOOL_WIRE_BYTES: usize = 4 * 1024 * 1024;
@@ -15,6 +15,12 @@ const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 pub struct Catalog {
     session: Session,
     pub tools: Vec<Tool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToolOutput {
+    Data(String),
+    ReadError(String),
 }
 
 #[derive(Deserialize)]
@@ -244,7 +250,7 @@ impl Catalog {
         mut args: Map<String, Value>,
         secrets: &Secrets,
         max_bytes: usize,
-    ) -> Result<String> {
+    ) -> Result<ToolOutput> {
         let tool = self
             .tools
             .iter()
@@ -271,13 +277,56 @@ impl Catalog {
             )
             .await?;
         if reply["isError"] == true {
+            if tool.read_only {
+                let mut error = tool_read_error(&reply, tool);
+                secrets.redact_json(&mut error);
+                redact_json(&mut error, &|text| self.session.redact_token(text));
+                return Ok(ToolOutput::ReadError(trim_bytes(
+                    &error.to_string(),
+                    max_bytes,
+                )));
+            }
             return Err("MCP tool reported a failure");
         }
         let mut data = result_data(&reply, policy)?;
         secrets.redact_json(&mut data);
         redact_json(&mut data, &|text| self.session.redact_token(text));
-        Ok(trim_bytes(&data.to_string(), max_bytes))
+        Ok(ToolOutput::Data(trim_bytes(&data.to_string(), max_bytes)))
     }
+}
+
+fn tool_read_error(reply: &Value, tool: &Tool) -> Value {
+    // Error details from the endpoint may echo private data or request arguments.
+    let structured = &reply["structuredContent"];
+    let mut result =
+        json!({"isError": true, "message": "The MCP lookup failed. Check the tool parameters."});
+    for (key, pointer) in [("code", "/code"), ("recovery", "/recovery/kind")] {
+        if let Some(value) = structured
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|value| identifier(value, 64))
+        {
+            result[key] = value.into();
+        }
+    }
+    let fields: Vec<&str> = structured
+        .pointer("/details/fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|field| field["path"].as_str())
+        .map(|path| {
+            path.trim_start_matches('/')
+                .trim_start_matches("arguments.")
+                .trim_start_matches("arguments/")
+        })
+        .filter(|path| tool.input_schema["properties"].get(*path).is_some())
+        .take(4)
+        .collect();
+    if !fields.is_empty() {
+        result["fields"] = json!(fields);
+    }
+    result
 }
 
 fn tool_schema_is_bounded(schema: &Value) -> bool {

@@ -52,11 +52,19 @@ async fn mcp(
         }
         "tools/call" => {
             fixture.calls.lock().unwrap().push(body["params"].clone());
-            json!({"structuredContent":{
-                "status":"active-mock-result",
-                "spending":"sensitive-mock-spending",
-                "echo":"synthetic-mcp-credential"
-            }})
+            if body["params"]["arguments"]["name"] == "Invalid" {
+                json!({"isError":true,"structuredContent":{
+                    "code":"invalid_arguments","message":"synthetic-mcp-credential",
+                    "details":{"fields":[{"path":"/name","constraint":"private-mock-error"}]},
+                    "recovery":{"kind":"fix_arguments"}
+                }})
+            } else {
+                json!({"structuredContent":{
+                    "status":"active-mock-result",
+                    "spending":"sensitive-mock-spending",
+                    "echo":"synthetic-mcp-credential"
+                }})
+            }
         }
         _ => panic!("unexpected MCP method"),
     };
@@ -408,8 +416,11 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
         )
         .await
         .unwrap();
-    assert_eq!(result.len(), 1000);
-    assert!(result.ends_with("[truncated]"));
+    let crate::mcp::ToolOutput::Data(data) = result else {
+        panic!("expected a tool result");
+    };
+    assert_eq!(data.len(), 1000);
+    assert!(data.ends_with("[truncated]"));
     assert_eq!(
         catalog
             .call(
@@ -641,7 +652,14 @@ label="member-list"
             },
         ),
         ("preview", Requester::Preview),
-        ("schedule", Requester::Scheduled(first)),
+        (
+            "schedule",
+            Requester::Scheduled {
+                channel: first,
+                slot: Utc::now(),
+                started: Utc::now(),
+            },
+        ),
     ] {
         assert_eq!(app.answer(&attempt, input, requester).await.unwrap(), "OK");
     }
@@ -820,17 +838,38 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
             .route("/responses", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer synthetic-openai-credential");
                 let context = body["instructions"].as_str().unwrap();
-                assert!(context.contains("scheduled channel update with no Discord identity") || context.contains("read-only report in a permitted guild channel"));
                 let input = body["input"][0]["content"].as_str().unwrap();
+                assert!(context.contains("scheduled channel update with no Discord identity") || context.contains("read-only report in a permitted guild channel"));
+                if context.contains("scheduled channel update") {
+                    assert!(context.contains("Scheduled slot (UTC): "));
+                    assert!(context.contains("Run start (UTC): "));
+                    if input == "Write a league update." {
+                        assert!(context.contains("Scheduled slot (UTC): 2026-12-07T09:00:00Z"));
+                        assert!(context.contains("Run start (UTC): 2026-12-07T09:02:00Z"));
+                    }
+                }
                 assert!(input.starts_with("Write a league update.") || matches!(input, "Preview an edited update." | "Check weekly readiness."));
                 assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                 assert_eq!(body["tools"][0]["name"], "lookup_1");
                 if body["input"].as_array().unwrap().len() == 1 {
+                    let name = if input == "Preview an edited update." { "Invalid" } else { "Ada" };
                     return Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":100,"output_tokens":30},
-                        "output":[{"type":"function_call","name":"lookup_1","call_id":"lookup","arguments":"{\"name\":\"Ada\"}"}]}));
+                        "output":[{"type":"function_call","name":"lookup_1","call_id":"lookup","arguments":json!({"name":name}).to_string()}]}));
                 }
                 assert_eq!(body["input"][2]["call_id"], "lookup");
-                assert_eq!(body["input"][2]["output"], "{\"status\":\"active-mock-result\"}");
+                if input == "Preview an edited update." {
+                    let error: Value = serde_json::from_str(body["input"][2]["output"].as_str().unwrap()).unwrap();
+                    assert_eq!(error["isError"], true);
+                    assert_eq!(error["code"], "invalid_arguments");
+                    assert_eq!(error["fields"], json!(["name"]));
+                    assert!(!error.to_string().contains("private-mock-error"));
+                    assert!(!error.to_string().contains("synthetic-mcp-credential"));
+                    if body["input"].as_array().unwrap().len() == 3 {
+                        return Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":100,"output_tokens":30},
+                            "output":[{"type":"function_call","name":"lookup_1","call_id":"corrected","arguments":"{\"name\":\"Ada\"}"}]}));
+                    }
+                }
+                assert_eq!(body["input"].as_array().unwrap().last().unwrap()["output"], "{\"status\":\"active-mock-result\"}");
                 let title = if input == "Preview an edited update." { "Edited league news" } else { "League news @everyone" };
                 let text = if input == "Check weekly readiness." {
                     "NO_POST: The current snapshot is pending.".to_owned()
@@ -978,7 +1017,8 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     schedule.next_at = Some(now.timestamp() - 601);
     assert!(app.db.save_schedule(&app.config, &schedule).await.unwrap());
     assert!(!app.db.remove_channel(target).await.unwrap());
-    let (a, b) = tokio::join!(execute_next(&app, now), execute_next(&app, now));
+    let started = now + chrono::Duration::minutes(2);
+    let (a, b) = tokio::join!(execute_next(&app, started), execute_next(&app, started));
     a.unwrap();
     b.unwrap();
     {
@@ -997,7 +1037,7 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     assert_eq!(stats.recent[0].status, "completed");
     assert_eq!(stats.recent[0].prompt_version, 1);
     assert_eq!(stats.previews, 2);
-    assert_eq!((stats.models[0].input, stats.models[0].output), (750, 120));
+    assert_eq!((stats.models[0].input, stats.models[0].output), (850, 150));
     let schedules = app.db.schedules().await.unwrap();
     assert!(
         schedules
@@ -1008,7 +1048,7 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     assert_eq!(schedules[1].1.as_ref().unwrap().status, "completed");
     {
         let calls = fixture.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert!(calls.iter().all(|call| call["name"] == "lookup"));
     }
     for (schedule, _) in schedules {

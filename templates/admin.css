@@ -202,6 +202,7 @@ button[aria-disabled="true"] { cursor: progress; }
 .delivery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; width: 100%; }
 .delivery-fields > div { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: .6rem; min-width: 0; }
 .delivery-fields select, .schedule-report, .schedule-target { min-height: 2.75rem; }
+.delivery-fields input[type="time"] { display: block; max-width: 100%; min-height: 2.75rem; }
 .delivery-fields:has(option[value="0"]:checked) .schedule-repeat, .schedule-start-hint { grid-column: 1 / -1; }
 .schedule-start-hint { margin: 0; color: var(--muted); font-size: .84rem; }
 .form-section:has(.schedule-report option:checked:not([value=""])) .schedule-custom { display: none; }
@@ -233,6 +234,7 @@ button[aria-disabled="true"] { cursor: progress; }
 .policy-import button { justify-self: start; }
 .policy-import textarea { font-family: var(--mono); }
 @media (max-width: 43rem) {
+  .delivery-fields { grid-template-columns: minmax(0, 1fr); }
   .tool-table { display: block; min-width: 0; }
   .tool-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .tool-table tbody, .tool-table tbody tr, .tool-table tbody th, .tool-table tbody td { display: block; width: 100%; }

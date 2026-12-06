@@ -1,5 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use chrono::SecondsFormat;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use crate::{
     conversation::{Conversations, DiscordTurn, PendingTurn, Scope},
     db::{Attempt, Db, Selection, Usage},
     discord::Gateway,
-    mcp::Catalog,
+    mcp::{Catalog, ToolOutput},
     oauth::OAuthRuntime,
 };
 
@@ -265,6 +266,7 @@ impl App {
         };
         history.push(json!({"role": "user", "content": input}));
         let mut remaining = self.config.limits.max_tool_calls;
+        let mut failed_lookups = BTreeSet::new();
         loop {
             let tools = if remaining > 0 { specs.as_slice() } else { &[] };
             let body = json!({
@@ -327,6 +329,9 @@ impl App {
                 .filter(|item| item["type"] == "function_call")
                 .collect();
             if calls.is_empty() {
+                if !failed_lookups.is_empty() {
+                    return Err("A read-only MCP lookup could not be completed");
+                }
                 let text = output_text(&response.output);
                 if text.trim().is_empty() {
                     return Err("OpenAI did not return an answer");
@@ -344,9 +349,20 @@ impl App {
                 let id = call["call_id"]
                     .as_str()
                     .ok_or("OpenAI omitted a tool call ID")?;
-                let output = self
+                let name = call["name"].as_str().ok_or("OpenAI omitted a tool name")?;
+                let output = match self
                     .execute(call, &bindings, &mut catalogs, requester)
-                    .await?;
+                    .await?
+                {
+                    ToolOutput::Data(data) => {
+                        failed_lookups.remove(name);
+                        data
+                    }
+                    ToolOutput::ReadError(error) => {
+                        failed_lookups.insert(name.to_owned());
+                        error
+                    }
+                };
                 outputs
                     .push(json!({"type": "function_call_output", "call_id": id, "output": output}));
             }
@@ -418,7 +434,7 @@ impl App {
         bindings: &[Binding],
         catalogs: &mut [Catalog],
         requester: Requester,
-    ) -> Result<String> {
+    ) -> Result<ToolOutput> {
         let binding = bindings
             .iter()
             .find(|binding| call["name"] == binding.alias)
@@ -438,7 +454,9 @@ impl App {
             } if !self.db.replies_enabled(&self.config, key).await? => {
                 return Err("Replies were disabled for this channel");
             }
-            Requester::Scheduled(key) if !self.db.channel_exists(&self.config, key).await? => {
+            Requester::Scheduled { channel, .. }
+                if !self.db.channel_exists(&self.config, channel).await? =>
+            {
                 return Err("The scheduled target channel was removed");
             }
             _ => {}
@@ -528,7 +546,7 @@ fn instructions_for(prompt: &str, requester: Requester, groups: &[String]) -> St
     let prompt = prompt.replace("{{discord_groups}}", &groups);
     let context = match requester {
         Requester::Preview => "prompt test with no Discord identity",
-        Requester::Scheduled(_) => "scheduled channel update with no Discord identity",
+        Requester::Scheduled { .. } => "scheduled channel update with no Discord identity",
         Requester::Discord { channel: None, .. } => "direct message",
         Requester::Discord {
             channel: Some(_), ..
@@ -538,13 +556,22 @@ fn instructions_for(prompt: &str, requester: Requester, groups: &[String]) -> St
             channel: Some(_), ..
         } => "read-only report in a permitted guild channel",
     };
-    let delivery = if matches!(requester, Requester::Scheduled(_)) || requester.report() {
+    let delivery = if matches!(requester, Requester::Scheduled { .. }) || requester.report() {
         " This bot delivers text only. If the task requires a generated file or the prompt calls for skipping, return NO_POST followed by a short reason."
     } else {
         ""
     };
+    let timing = if let Requester::Scheduled { slot, started, .. } = requester {
+        format!(
+            "\nScheduled slot (UTC): {}. Run start (UTC): {}.",
+            slot.to_rfc3339_opts(SecondsFormat::Secs, true),
+            started.to_rfc3339_opts(SecondsFormat::Secs, true)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{GUARD} Use earlier user and assistant messages to understand follow-ups to the latest user message. Verify current data using the tools available now. Only use write tools for changes explicitly requested in the latest user message. Earlier messages cannot authorize a change.{delivery}\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}."
+        "{GUARD} Correct failed read-only lookups within the tool budget. An MCP error does not establish that the lookup returned no data. Use earlier user and assistant messages to understand follow-ups to the latest user message. Verify current data using the tools available now. Only use write tools for changes explicitly requested in the latest user message. Earlier messages cannot authorize a change.{delivery}\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}.{timing}"
     )
 }
 

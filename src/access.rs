@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Utc};
 use sqlx::{Any, Transaction, query, query_as, query_scalar};
 
 use crate::{
@@ -12,7 +13,11 @@ use crate::{
 pub enum Requester {
     #[default]
     Preview,
-    Scheduled(ChannelKey),
+    Scheduled {
+        channel: ChannelKey,
+        slot: DateTime<Utc>,
+        started: DateTime<Utc>,
+    },
     Discord {
         user_id: u64,
         channel: Option<ChannelKey>,
@@ -26,7 +31,7 @@ pub enum Requester {
 impl Requester {
     pub fn user_id(self) -> Option<String> {
         match self {
-            Self::Preview | Self::Scheduled(_) => None,
+            Self::Preview | Self::Scheduled { .. } => None,
             Self::Discord { user_id, .. } | Self::Report { user_id, .. } => {
                 Some(user_id.to_string())
             }
@@ -46,7 +51,7 @@ impl Requester {
 
     pub fn channel(self) -> Option<ChannelKey> {
         match self {
-            Self::Scheduled(channel) => Some(channel),
+            Self::Scheduled { channel, .. } => Some(channel),
             Self::Discord { channel, .. } | Self::Report { channel, .. } => channel,
             Self::Preview => None,
         }

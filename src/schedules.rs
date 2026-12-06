@@ -118,6 +118,7 @@ pub struct Schedule {
 pub struct ScheduleRun {
     pub schedule: Schedule,
     pub attempt: Attempt,
+    pub due_at: DateTime<Utc>,
 }
 
 pub struct LastRun {
@@ -370,6 +371,7 @@ impl Db {
             break Some(ScheduleRun {
                 schedule,
                 attempt: Attempt { id, prompt },
+                due_at: DateTime::from_timestamp(due, 0).ok_or("Invalid scheduled slot time")?,
             });
         };
         tx.commit().await.db()?;
@@ -415,7 +417,7 @@ pub async fn run(app: Arc<App>) {
 
 pub async fn execute_next(app: &App, now: DateTime<Utc>) -> Result<()> {
     if let Some(run) = app.db.claim_schedule(now).await? {
-        let failure = deliver(app, &run).await.err();
+        let failure = deliver(app, &run, now).await.err();
         discord::finish(app, run.attempt.id, failure).await;
     }
     Ok(())
@@ -428,7 +430,7 @@ pub async fn verify_target(app: &App, target: ChannelKey) -> Result<()> {
     discord::verify_channel(app, target).await
 }
 
-async fn deliver(app: &App, run: &ScheduleRun) -> Result<()> {
+async fn deliver(app: &App, run: &ScheduleRun, started: DateTime<Utc>) -> Result<()> {
     let schedule = &run.schedule;
     verify_target(app, schedule.target).await?;
     if !app.db.schedule_is_current(schedule).await? {
@@ -438,7 +440,11 @@ async fn deliver(app: &App, run: &ScheduleRun) -> Result<()> {
         .answer(
             &run.attempt,
             &schedule.prompt,
-            Requester::Scheduled(schedule.target),
+            Requester::Scheduled {
+                channel: schedule.target,
+                slot: run.due_at,
+                started,
+            },
         )
         .await?;
     if no_post_reason(&text).is_some() {
