@@ -117,6 +117,16 @@ CREATE TABLE IF NOT EXISTS report_prompts (
     prompt TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS report_scripts (
+    alias TEXT NOT NULL REFERENCES report_prompts(alias) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1)),
+    published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0,1)),
+    PRIMARY KEY (alias, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS published_report_script ON report_scripts(alias) WHERE published=1;
+
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

@@ -7,6 +7,7 @@ mod db;
 mod discord;
 mod mcp;
 mod oauth;
+mod reports;
 mod schedules;
 mod workflow;
 

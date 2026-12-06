@@ -11,6 +11,7 @@ use crate::{
     channels::{ChannelKey, ManagedChannel},
     config::Result,
     discord,
+    reports::Program,
     schedules::{
         REPEATS, Recurrence, Schedule, no_post_reason, normalize_report_alias, parse_minute,
         verify_target,
@@ -76,7 +77,7 @@ struct ScheduleEditor {
 }
 
 #[derive(Clone)]
-enum PreviewOutput {
+pub(super) enum PreviewOutput {
     Messages(Vec<String>),
     Skip(String),
 }
@@ -85,6 +86,7 @@ struct ReportEditor {
     alias: String,
     prompt: String,
     open: bool,
+    published: i64,
 }
 
 struct ScheduleView {
@@ -314,13 +316,13 @@ async fn save_report(app: &App, form: &ReportForm) -> Result<&'static str> {
 }
 
 async fn preview_schedule(app: &App, form: &ScheduleForm) -> Result<PreviewOutput> {
-    let prompt = if let Some(alias) = form.alias() {
+    let program = if let Some(alias) = form.alias() {
         app.db
-            .report_prompt(alias)
+            .report_program(alias)
             .await?
             .ok_or("Select a saved report prompt.")?
     } else {
-        checked_prompt(app, form.prompt.as_deref().unwrap_or(""))?.to_owned()
+        Program::Prompt(checked_prompt(app, form.prompt.as_deref().unwrap_or(""))?.to_owned())
     };
     let target = form.target()?;
     verify_target(app, target).await?;
@@ -330,10 +332,10 @@ async fn preview_schedule(app: &App, form: &ScheduleForm) -> Result<PreviewOutpu
         .map_err(|_| "The bot is busy. Try again shortly.")?;
     let attempt = app.db.begin_schedule_preview().await?;
     let now = Utc::now();
-    let answer = app
-        .answer(
+    let answer = program
+        .run(
+            app,
             &attempt,
-            &prompt,
             Requester::Scheduled {
                 channel: target,
                 slot: now,
@@ -342,16 +344,19 @@ async fn preview_schedule(app: &App, form: &ScheduleForm) -> Result<PreviewOutpu
         )
         .await;
     discord::finish(app, attempt.id, answer.as_ref().err().copied()).await;
-    let answer = answer?;
-    if let Some(reason) = no_post_reason(&answer) {
-        return Ok(PreviewOutput::Skip(reason.to_owned()));
+    Ok(format_preview(app, &answer?))
+}
+
+pub(super) fn format_preview(app: &App, answer: &str) -> PreviewOutput {
+    if let Some(reason) = no_post_reason(answer) {
+        return PreviewOutput::Skip(reason.to_owned());
     }
-    let rendered = discord::render_markdown(&answer);
-    Ok(PreviewOutput::Messages(
+    let rendered = discord::render_markdown(answer);
+    PreviewOutput::Messages(
         discord::message_parts(&rendered, app.config.limits.max_reply_chars)
             .map(str::to_owned)
             .collect(),
-    ))
+    )
 }
 
 fn checked_prompt<'a>(app: &App, prompt: &'a str) -> Result<&'a str> {
@@ -392,7 +397,7 @@ async fn save(app: &App, form: &ScheduleForm) -> Result<&'static str> {
     let alias = form.alias();
     let prompt = if let Some(alias) = alias {
         app.db
-            .report_prompt(alias)
+            .report_program(alias)
             .await?
             .ok_or("Select a saved report prompt.")?;
         ""
@@ -567,7 +572,7 @@ async fn show(
     let reports = match app.db.report_prompts().await {
         Ok(rows) => rows
             .into_iter()
-            .map(|(alias, prompt)| {
+            .map(|(alias, prompt, published)| {
                 let edit =
                     report_draft.filter(|draft| draft.action != "create" && draft.alias == alias);
                 let prompt = edit
@@ -577,6 +582,7 @@ async fn show(
                     alias,
                     prompt: app.secrets.redact(prompt),
                     open: edit.is_some(),
+                    published,
                 }
             })
             .collect(),
@@ -597,6 +603,7 @@ async fn show(
             alias: new_report.map_or_else(String::new, |draft| app.secrets.redact(&draft.alias)),
             prompt: new_report.map_or_else(String::new, |draft| app.secrets.redact(&draft.prompt)),
             open: new_report.is_some(),
+            published: 0,
         },
         repeats: &REPEATS,
         max_schedule_prompt: MAX_SCHEDULE_PROMPT_BYTES,

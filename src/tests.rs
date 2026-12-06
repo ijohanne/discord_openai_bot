@@ -290,6 +290,255 @@ async fn records_usage_when_openai_runs_out_of_output_tokens() {
 }
 
 #[tokio::test]
+async fn lua_reports_preview_publish_run_and_rollback_without_model_usage() {
+    let fixture = Arc::new(Fixture::default());
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let url = serve(
+        Router::new()
+            .route("/mcp", post(mcp).with_state(Arc::clone(&fixture)))
+            .route(
+                "/channels/2",
+                get(|| async { Json(json!({"id":"2", "guild_id":"1"})) }),
+            )
+            .route(
+                "/channels/2/messages",
+                post({
+                    let posts = Arc::clone(&posts);
+                    move |Json(body): Json<Value>| {
+                        let posts = Arc::clone(&posts);
+                        async move {
+                            posts.lock().unwrap().push(body);
+                            StatusCode::CREATED
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let config = toml::from_str(&format!(
+        r#"
+        [mcp.test]
+        url = "{url}/mcp"
+        credential = "MCP_LOOKUP"
+        [mcp.test.tools.lookup]
+        fixed_arguments = {{ tenant = "inside" }}
+        result_fields = {{ status = "/status" }}
+        [mcp.test.tools.edit]
+    "#
+    ))
+    .unwrap();
+    let app = App::with_test_discord(
+        App::new(
+            config,
+            Secrets::fixture(&[
+                ("MCP_LOOKUP", "synthetic-mcp-credential"),
+                ("ADMIN_PASSWORD", "synthetic-admin-credential"),
+                ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+            ]),
+            Db::fixture().await,
+            "form-token".into(),
+        )
+        .unwrap(),
+        url,
+    );
+    let target = ChannelKey {
+        guild: 1,
+        channel: 2,
+    };
+    assert!(
+        app.db
+            .add_channel(&app.config, target, "updates", true)
+            .await
+            .unwrap()
+    );
+    assert!(app.db.add_connection("test", "test", None).await.unwrap());
+    let selection = app.db.selection("test").await.unwrap().unwrap();
+    for scope in [ToolScope::Channel(target), ToolScope::DirectMessages] {
+        app.db
+            .grant_tool_scope(&app.config, "test", "lookup", scope, &selection)
+            .await
+            .unwrap();
+    }
+    assert!(
+        app.db
+            .save_group(None, "reviewers", true, &["101".into()])
+            .await
+            .unwrap()
+    );
+    let group = app.db.discord_groups().await.unwrap()[0].id;
+    app.db
+        .grant_tool_scope(
+            &app.config,
+            "test",
+            "edit",
+            ToolScope::Group(group),
+            &selection,
+        )
+        .await
+        .unwrap();
+
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::new();
+    let first = r#"local result = mcp("test", "lookup", {name="Ada"}); return result.status .. " @ " .. date(ctx.slot,"UTC","%H:%M")"#;
+    let second = "return 'New draft'";
+    let submit = |path: &str,
+                  action: &str,
+                  source: &str,
+                  draft: &str,
+                  published: &str,
+                  version: &str,
+                  creating: &str| {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("csrf", "form-token"),
+                ("action", action),
+                ("alias", "calendar"),
+                ("source", source),
+                ("draft", draft),
+                ("published", published),
+                ("version", version),
+                ("creating", creating),
+                ("target", "1:2"),
+                ("slot", "2026-12-07T08:30"),
+            ])
+            .finish();
+        client
+            .post(format!("{admin_url}{path}"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+    };
+    let preview = submit(
+        "/reports/script/preview",
+        "preview",
+        first,
+        "0",
+        "0",
+        "0",
+        "true",
+    )
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(preview.contains("active-mock-result @ 08:30"));
+    assert!(app.db.report_program("calendar").await.unwrap().is_none());
+    assert!(posts.lock().unwrap().is_empty());
+    let saved = submit("/reports/script", "save", first, "0", "0", "0", "true")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(saved.contains("Lua draft saved."));
+    assert!(app.db.report_aliases().await.unwrap().is_empty());
+    let published = submit("/reports/script", "publish", "", "1", "0", "0", "false")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(published.contains("Lua report published."));
+    assert_eq!(app.db.report_aliases().await.unwrap(), ["calendar"]);
+    app.db
+        .save_script("calendar", 1, second, false)
+        .await
+        .unwrap();
+
+    let dm = Requester::Discord {
+        user_id: 101,
+        channel: None,
+    };
+    let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
+    crate::discord::process(&app, attempt, (None, 2), 500, "report calendar".into(), dm).await;
+    assert!(
+        posts.lock().unwrap()[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("active-mock-result @ ")
+    );
+
+    let now = DateTime::parse_from_rfc3339("2026-12-07T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(
+        app.db
+            .save_schedule(
+                &app.config,
+                &Schedule {
+                    id: 0,
+                    name: "Calendar".into(),
+                    target,
+                    prompt: String::new(),
+                    report_alias: Some("calendar".into()),
+                    recurrence: Recurrence::calendar(127, "09:00").unwrap(),
+                    next_at: Some(now.timestamp()),
+                    revision: 0,
+                }
+            )
+            .await
+            .unwrap()
+    );
+    execute_next(&app, now).await.unwrap();
+    assert_eq!(
+        posts.lock().unwrap()[1]["content"],
+        "active-mock-result @ 09:00"
+    );
+    app.db
+        .publish_script("calendar", 2, 1, false)
+        .await
+        .unwrap();
+    let rolled = submit("/reports/script", "rollback", "", "2", "2", "1", "false")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rolled.contains("Report version restored."));
+    assert_eq!(
+        app.db
+            .report_scripts("calendar")
+            .await
+            .unwrap()
+            .unwrap()
+            .published,
+        1
+    );
+    assert!(app.db.overview(7).await.unwrap().models.is_empty());
+
+    let report_requester = Requester::Report {
+        user_id: 101,
+        channel: None,
+    };
+    assert_eq!(crate::reports::lua::run(&app, "return tostring(io == nil and os == nil and package == nil and load == nil and debug == nil and coroutine == nil)", report_requester).await.unwrap(), "true");
+    assert_eq!(
+        crate::reports::lua::run(&app, "while true do end", report_requester).await,
+        Err("The Lua report exceeded its execution limit")
+    );
+    assert_eq!(
+        crate::reports::lua::run(
+            &app,
+            r#"return mcp("test","edit",{points=1})"#,
+            report_requester
+        )
+        .await,
+        Err("The report is missing read access to an MCP tool")
+    );
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["name"] == "lookup" && call["arguments"]["tenant"] == "inside")
+    );
+}
+
+#[tokio::test]
 async fn report_dm_refreshes_typing_and_delivers_large_openai_responses() {
     let pulses = Arc::new(AtomicUsize::new(0));
     let model_ready = Arc::new(tokio::sync::Notify::new());

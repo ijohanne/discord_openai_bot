@@ -46,6 +46,11 @@ const TABLES: &[(&str, &str, bool)] = &[
     ("dm_tool_grants", "connection,tool", false),
     ("report_prompts", "alias,prompt", false),
     (
+        "report_scripts",
+        "alias,version,source,released,published",
+        false,
+    ),
+    (
         "schedules",
         "id,name,guild_id,channel_id,prompt,weekdays,minute,next_at,revision,interval_hours,interval_start_minute,report_alias",
         true,

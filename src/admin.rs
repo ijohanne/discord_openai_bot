@@ -28,6 +28,7 @@ use crate::{
 mod delivery;
 mod directory;
 mod mcp_policy;
+mod scripts;
 
 const STYLESHEET: &str = include_str!("../templates/admin.css");
 
@@ -56,6 +57,20 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/schedules", axum::routing::post(delivery::schedule_action))
         .route("/reports", axum::routing::post(delivery::report_action))
+        .route(
+            "/reports/script",
+            get(scripts::page)
+                .post(scripts::save)
+                .layer(DefaultBodyLimit::max(108_000)),
+        )
+        .route(
+            "/reports/script/preview",
+            axum::routing::post(scripts::preview).layer(DefaultBodyLimit::max(108_000)),
+        )
+        .route(
+            "/reports/script/generate",
+            axum::routing::post(scripts::generate).layer(DefaultBodyLimit::max(120_000)),
+        )
         .route(
             "/schedules/preview",
             axum::routing::post(delivery::schedule_preview),
@@ -101,7 +116,11 @@ pub fn router(app: Arc<App>) -> Router {
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut response = if authorized(request.headers(), app.secrets.get("ADMIN_PASSWORD")) {
         let path = request.uri().path();
-        let may_change_access = (request.method() == Method::POST && path != "/schedules/preview")
+        let may_change_access = (request.method() == Method::POST
+            && !matches!(
+                path,
+                "/schedules/preview" | "/reports/script/preview" | "/reports/script/generate"
+            ))
             || path == "/mcp/oauth/callback";
         if may_change_access {
             app.conversations.invalidate();

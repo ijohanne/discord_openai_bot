@@ -37,11 +37,13 @@
     <p class="schedule-by-hours schedule-start-hint" id="schedule-start-hint-{{ editor.id }}">First run at the next occurrence of this time. Leave blank to start after one interval.</p>
   </div>
   {% if !reports.is_empty() %}
-  <label for="schedule-report-{{ editor.id }}">Prompt source</label>
+  <label for="schedule-report-{{ editor.id }}">Report source</label>
   <select id="schedule-report-{{ editor.id }}" class="schedule-report" name="report_alias">
     <option value="">Custom prompt</option>
     {% for report in reports %}
+    {% if !report.prompt.is_empty() || report.published > 0 %}
     <option value="{{ report.alias }}" {% if editor.report_alias == report.alias %}selected{% endif %}>{{ report.alias }}</option>
+    {% endif %}
     {% endfor %}
   </select>
   {% endif %}
@@ -188,17 +190,20 @@
     {% endif %}
   </section>
   <section class="panel report-prompts" id="report-prompts" aria-labelledby="report-prompts-heading">
-    <header class="panel-head"><div><h2 id="report-prompts-heading">Report prompts</h2><p>Reuse a prompt in a schedule or ask for it in Discord with <code>report &lt;alias&gt;</code>.</p></div></header>
+    <header class="panel-head"><div><h2 id="report-prompts-heading">Reports</h2><p>Use a saved report in a schedule or ask for it in Discord with <code>report &lt;alias&gt;</code>.</p></div></header>
     {% for report in reports %}
     <details class="connection" {% if report.open %}open{% endif %}>
-      <summary><span class="group-name">{{ report.alias }}</span></summary>
+      <summary><span class="group-name">{{ report.alias }}</span>{% if report.published > 0 %}<span class="schedule-meta">Lua v{{ report.published }}</span>{% endif %}</summary>
+      <p><a href="/reports/script?alias={{ report.alias }}">Edit Lua script</a></p>
+      {% if !report.prompt.is_empty() %}
       <form class="form-section group-edit" method="post" action="/reports#report-prompts">
         <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
         <input type="hidden" name="alias" value="{{ report.alias }}">
-        <label for="report-prompt-{{ report.alias }}">Prompt</label>
+        <label for="report-prompt-{{ report.alias }}">{% if report.published > 0 %}Fallback prompt{% else %}Prompt{% endif %}</label>
         <textarea id="report-prompt-{{ report.alias }}" name="prompt" rows="6" maxlength="{{ max_schedule_prompt }}" required>{{ report.prompt }}</textarea>
         <button name="action" value="save">Save report prompt</button>
       </form>
+      {% endif %}
       <details class="remove group-remove">
         <summary>Remove report prompt</summary>
         <form method="post" action="/reports#report-prompts">
@@ -209,6 +214,7 @@
       </details>
     </details>
     {% endfor %}
+    <p class="connection"><a href="/reports/script">Create a Lua report</a></p>
     <details class="connection delivery-add" {% if new_report.open %}open{% endif %}>
       <summary>Create a report prompt</summary>
       <form class="form-section group-edit" method="post" action="/reports#report-prompts">

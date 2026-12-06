@@ -1,0 +1,116 @@
+{% extends "layout.html" %}
+{% block content %}
+<header class="page-head">
+  <a href="/channels#report-prompts">Back to reports</a>
+  <h1>{% if creating %}Create a Lua report{% else %}{{ alias }}{% endif %}</h1>
+  <p>Run a saved script from Discord or a schedule.</p>
+</header>
+<div class="prompt-layout">
+  <div class="prompt-work">
+    <section class="panel" aria-labelledby="script-heading">
+      <header class="panel-head"><div><h2 id="script-heading">Lua editor</h2>{% if state.draft > 0 %}<p>Draft v{{ state.draft }}</p>{% endif %}</div></header>
+      <form class="form-section" method="post" action="/reports/script">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="draft" value="{{ state.draft }}">
+        <input type="hidden" name="published" value="{{ state.published }}">
+        <input type="hidden" name="creating" value="{{ creating }}">
+        {% if creating %}
+        <label for="script-alias">Alias</label>
+        <input id="script-alias" name="alias" value="{{ alias }}" maxlength="32" placeholder="weekly-standings" autocapitalize="none" required>
+        {% else %}
+        <input type="hidden" name="alias" value="{{ alias }}">
+        {% endif %}
+        <label for="lua-source">Script</label>
+        <textarea id="lua-source" class="script-source" name="source" rows="16" maxlength="{{ max_source }}" spellcheck="false" autocapitalize="none" required>{{ source }}</textarea>
+        <details>
+          <summary>Available functions</summary>
+          <p>Read MCP data with <code>mcp(connection, tool, args)</code>. <code>ctx.slot</code> and <code>ctx.run_at</code> are Unix seconds. Use <code>timestamp(iso)</code> and <code>date(seconds, zone, pattern)</code> to work with dates. Return Discord message text or <code>NO_POST</code> with a reason.</p>
+        </details>
+        <div class="delivery-fields">
+          <div>
+            <label for="script-target">Preview channel</label>
+            <select id="script-target" name="target">
+              <option value="">Select a saved channel</option>
+              {% for (id, label) in channels %}
+              <option value="{{ id }}" {% if id.as_str() == target.as_str() %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="script-slot">Test time (UTC)</label>
+            <input id="script-slot" name="slot" type="datetime-local" value="{{ slot }}" aria-describedby="script-slot-hint">
+            <small id="script-slot-hint">Leave blank to use the current time.</small>
+          </div>
+        </div>
+        <div class="schedule-actions">
+          <button class="primary" name="action" value="save">Save draft</button>
+          <button name="action" value="preview" formaction="/reports/script/preview#script-result" formnovalidate data-pending="Running preview…">Preview</button>
+        </div>
+        <details {% if !description.is_empty() %}open{% endif %}>
+          <summary>Draft from a description</summary>
+          <div class="script-generation">
+            <label for="script-description">What should the report do?</label>
+            <textarea id="script-description" name="description" rows="4" maxlength="4000">{{ description }}</textarea>
+            <small>The draft uses the tools available in the selected preview channel.</small>
+            <button name="action" value="generate" formaction="/reports/script/generate" formnovalidate data-pending="Drafting script…">Generate draft</button>
+          </div>
+        </details>
+        <span class="sr-only" role="status"></span>
+      </form>
+      {% if let Some(result) = result %}
+      <section class="preview" id="script-result" aria-labelledby="script-result-title" tabindex="-1">
+        <h3 id="script-result-title">Preview</h3>
+        {% match result %}
+        {% when Ok with (PreviewOutput::Messages(messages)) %}
+          <p class="schedule-preview-meta">Dashboard only</p>
+          {% for message in messages %}<div class="schedule-preview-message">{{ message }}</div>{% endfor %}
+        {% when Ok with (PreviewOutput::Skip(reason)) %}
+          <p class="schedule-preview-meta">This run would skip posting.</p>
+          {% if !reason.is_empty() %}<div class="schedule-preview-message">{{ reason }}</div>{% endif %}
+        {% when Err with (reason) %}<p class="warn-text" role="alert">{{ reason }}</p>
+        {% endmatch %}
+      </section>
+      {% endif %}
+    </section>
+  </div>
+  <section class="panel revisions" aria-labelledby="script-versions-heading">
+    <header class="panel-head"><h2 id="script-versions-heading">Published versions</h2></header>
+    <div class="release">
+      <p>{% if state.published > 0 %}Active Lua v{{ state.published }}{% else if state.has_prompt %}The prompt is active.{% else %}Save and publish a draft to make the report available.{% endif %}</p>
+      {% if !creating && state.draft > 0 && state.draft != state.published %}
+      <form method="post" action="/reports/script">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="alias" value="{{ alias }}">
+        <input type="hidden" name="published" value="{{ state.published }}">
+        <input type="hidden" name="draft" value="{{ state.draft }}">
+        <button name="action" value="publish">Publish saved v{{ state.draft }}</button>
+      </form>
+      {% endif %}
+    </div>
+    <ul class="versions">
+      {% for version in state.history %}
+      {% if *version != state.published %}
+      <li><form method="post" action="/reports/script">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="alias" value="{{ alias }}">
+        <input type="hidden" name="published" value="{{ state.published }}">
+        <input type="hidden" name="draft" value="{{ state.draft }}">
+        <input type="hidden" name="version" value="{{ version }}">
+        <button name="action" value="rollback">Restore Lua v{{ version }}</button>
+      </form></li>
+      {% endif %}
+      {% endfor %}
+      {% if state.has_prompt && state.published > 0 %}
+      <li><form method="post" action="/reports/script">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="alias" value="{{ alias }}">
+        <input type="hidden" name="published" value="{{ state.published }}">
+        <input type="hidden" name="draft" value="{{ state.draft }}">
+        <input type="hidden" name="version" value="0">
+        <button name="action" value="rollback">Restore prompt</button>
+      </form></li>
+      {% endif %}
+    </ul>
+  </section>
+</div>
+{% endblock %}

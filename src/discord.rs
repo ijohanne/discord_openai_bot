@@ -23,6 +23,7 @@ use crate::{
     conversation::DiscordTurn,
     db::Attempt,
     db::Db,
+    reports::Program,
     schedules::{no_post_reason, normalize_report_alias},
     workflow::{Answer, App, MODEL_OUTPUT_LIMIT, MODEL_TRANSPORT_LIMIT, REPLY_TIMED_OUT},
 };
@@ -312,9 +313,9 @@ async fn report_reply(
     };
     let requester = Requester::Report { user_id, channel };
     if let Some(alias) = &alias
-        && let Some(prompt) = app.db.report_prompt(alias).await?
+        && let Some(program) = app.db.report_program(alias).await?
     {
-        return answer_report(app, attempt, &prompt, requester)
+        return answer_report(app, attempt, program, requester)
             .await
             .map(Some);
     }
@@ -330,9 +331,9 @@ async fn report_reply(
         .flat_map(|alias| all.iter().filter(move |name| name.starts_with(alias)))
         .collect();
     if let [matched] = matches.as_slice()
-        && let Some(prompt) = app.db.report_prompt(matched).await?
+        && let Some(program) = app.db.report_program(matched).await?
     {
-        return answer_report(app, attempt, &prompt, requester)
+        return answer_report(app, attempt, program, requester)
             .await
             .map(Some);
     }
@@ -359,10 +360,10 @@ async fn report_reply(
 async fn answer_report(
     app: &App,
     attempt: &Attempt,
-    prompt: &str,
+    program: Program,
     requester: Requester,
 ) -> Result<String> {
-    let text = app.answer(attempt, prompt, requester).await?;
+    let text = program.run(app, attempt, requester).await?;
     if let Some(reason) = no_post_reason(&text) {
         return Ok(if reason.is_empty() {
             "Report skipped.".into()

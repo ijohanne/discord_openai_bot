@@ -30,3 +30,5 @@ twilight-gateway = { version = "0.17", default-features = false, features = ["ru
 twilight-model = "0.17"
 url = { version = "2", features = ["serde"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "send", "serde"] }
+chrono-tz = "0.10"

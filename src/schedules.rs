@@ -8,7 +8,7 @@ use crate::{
     channels::ChannelKey,
     config::{Config, Result, identifier},
     db::{Attempt, Db, StorageResult, active_prompt},
-    discord,
+    discord, reports,
     workflow::App,
 };
 
@@ -119,6 +119,7 @@ pub struct ScheduleRun {
     pub schedule: Schedule,
     pub attempt: Attempt,
     pub due_at: DateTime<Utc>,
+    script: Option<String>,
 }
 
 pub struct LastRun {
@@ -173,25 +174,21 @@ fn row_schedule(row: &AnyRow) -> Result<Schedule> {
 
 impl Db {
     pub async fn report_aliases(&self) -> Result<Vec<String>> {
-        query_scalar("SELECT alias FROM report_prompts ORDER BY alias")
+        query_scalar("SELECT r.alias FROM report_prompts r WHERE r.prompt<>'' OR EXISTS
+                      (SELECT 1 FROM report_scripts s WHERE s.alias=r.alias AND s.published=1) ORDER BY r.alias")
             .fetch_all(&self.pool)
             .await
             .db()
     }
 
-    pub async fn report_prompts(&self) -> Result<Vec<(String, String)>> {
-        query_as("SELECT alias, prompt FROM report_prompts ORDER BY alias")
-            .fetch_all(&self.pool)
-            .await
-            .db()
-    }
-
-    pub async fn report_prompt(&self, alias: &str) -> Result<Option<String>> {
-        query_scalar("SELECT prompt FROM report_prompts WHERE alias=$1")
-            .bind(alias)
-            .fetch_optional(&self.pool)
-            .await
-            .db()
+    pub async fn report_prompts(&self) -> Result<Vec<(String, String, i64)>> {
+        query_as(
+            "SELECT r.alias, r.prompt, coalesce(s.version,0) FROM report_prompts r
+                  LEFT JOIN report_scripts s ON r.alias=s.alias AND s.published=1 ORDER BY r.alias",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .db()
     }
 
     pub async fn save_report_prompt(
@@ -326,8 +323,9 @@ impl Db {
         let result = loop {
             let Some(row) = query(
                 "SELECT s.id, s.name, s.guild_id, s.channel_id, coalesce(p.prompt,s.prompt), s.weekdays,
-                        s.minute, s.next_at, s.revision, s.interval_hours, s.interval_start_minute, s.report_alias
+                        s.minute, s.next_at, s.revision, s.interval_hours, s.interval_start_minute, s.report_alias, script.source
                  FROM schedules s LEFT JOIN report_prompts p ON p.alias=s.report_alias
+                 LEFT JOIN report_scripts script ON script.alias=s.report_alias AND script.published=1
                  WHERE s.next_at<=$1 ORDER BY s.next_at, s.id LIMIT 1",
             ).bind(now.timestamp()).fetch_optional(&mut *tx).await.db()?
             else { break None; };
@@ -372,6 +370,7 @@ impl Db {
                 schedule,
                 attempt: Attempt { id, prompt },
                 due_at: DateTime::from_timestamp(due, 0).ok_or("Invalid scheduled slot time")?,
+                script: row.try_get(12).db()?,
             });
         };
         tx.commit().await.db()?;
@@ -436,17 +435,18 @@ async fn deliver(app: &App, run: &ScheduleRun, started: DateTime<Utc>) -> Result
     if !app.db.schedule_is_current(schedule).await? {
         return Err("The schedule was paused or changed");
     }
-    let text = app
-        .answer(
-            &run.attempt,
-            &schedule.prompt,
-            Requester::Scheduled {
-                channel: schedule.target,
-                slot: run.due_at,
-                started,
-            },
-        )
-        .await?;
+    let requester = Requester::Scheduled {
+        channel: schedule.target,
+        slot: run.due_at,
+        started,
+    };
+    let text = match &run.script {
+        Some(source) => reports::lua::run(app, source, requester).await?,
+        None => {
+            app.answer(&run.attempt, &schedule.prompt, requester)
+                .await?
+        }
+    };
     if no_post_reason(&text).is_some() {
         return app.db.mark_schedule_skipped(run.attempt.id).await;
     }

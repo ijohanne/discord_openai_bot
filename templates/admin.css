@@ -211,6 +211,8 @@ button[aria-disabled="true"] { cursor: progress; }
 .delivery-add > summary { font-weight: 650; }
 .delivery-state { margin-top: .35rem; overflow-wrap: anywhere; }
 .schedule-actions { display: flex; flex-wrap: wrap; gap: .55rem; }
+.script-source { font-family: var(--mono); tab-size: 4; }
+.script-generation { display: grid; justify-items: start; gap: .55rem; margin-block: .6rem; }
 @media (min-width: 62.01rem) {
   .prompt-layout.delivery-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
   .delivery-layout > .report-prompts { grid-column: 2; }
