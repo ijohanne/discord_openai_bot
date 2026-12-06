@@ -194,7 +194,7 @@ impl Config {
         let limits = &self.limits;
         if !(5..=180).contains(&limits.timeout_seconds)
             || limits.max_tool_calls > 12
-            || !(256..=16_384).contains(&limits.max_tool_result_bytes)
+            || !(256..=131_072).contains(&limits.max_tool_result_bytes)
             || !(128..=32_768).contains(&limits.max_output_tokens)
             || !(64..=2000).contains(&limits.max_reply_chars)
             || !(1..=16).contains(&limits.max_concurrent)
@@ -383,5 +383,17 @@ mod tests {
             assert!(config.validate(false).is_ok());
         }
         assert!(!model_identifier("not a model"));
+    }
+
+    #[test]
+    fn accepts_large_mcp_report_budget_within_transport_bounds() {
+        let report_budget = |bytes| {
+            toml::from_str::<Config>(&format!("[limits]\nmax_tool_result_bytes = {bytes}"))
+                .unwrap()
+                .validate(false)
+        };
+        assert!(report_budget(98_304).is_ok());
+        assert!(report_budget(131_072).is_ok());
+        assert!(report_budget(131_073).is_err());
     }
 }
