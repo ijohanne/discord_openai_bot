@@ -23,6 +23,7 @@ use crate::{
     conversation::DiscordTurn,
     db::Attempt,
     db::Db,
+    schedules::{no_post_reason, normalize_report_alias},
     workflow::{Answer, App, MODEL_OUTPUT_LIMIT},
 };
 
@@ -170,13 +171,22 @@ pub(crate) async fn process(
             pending_turn: None,
         })
     } else {
-        app.answer_discord(
-            &attempt,
-            &input,
-            requester,
-            DiscordTurn { channel, message },
-        )
-        .await
+        match report_reply(app, &attempt, &input, requester).await {
+            Ok(Some(text)) => Ok(Answer {
+                text,
+                pending_turn: None,
+            }),
+            Ok(None) => {
+                app.answer_discord(
+                    &attempt,
+                    &input,
+                    requester,
+                    DiscordTurn { channel, message },
+                )
+                .await
+            }
+            Err(reason) => Err(reason),
+        }
     };
     if requester.direct()
         && !app
@@ -234,6 +244,99 @@ pub(crate) async fn process(
             let _ = post(app, channel, &nonce, message).await;
         }
     }
+}
+
+async fn report_reply(
+    app: &App,
+    attempt: &Attempt,
+    input: &str,
+    requester: Requester,
+) -> Result<Option<String>> {
+    let Requester::Discord { user_id, channel } = requester else {
+        return Ok(None);
+    };
+    let input = input.trim_end_matches(['?', '!', '.']).to_ascii_lowercase();
+    let explicit = input.strip_prefix("report ");
+    let list = matches!(input.as_str(), "report" | "reports" | "list reports");
+    let alias = if let Some(name) = explicit {
+        normalize_report_alias(name)
+    } else if list {
+        None
+    } else {
+        let name = [
+            "can you show me ",
+            "can you show ",
+            "show me ",
+            "show ",
+            "run ",
+        ]
+        .iter()
+        .find_map(|prefix| input.strip_prefix(prefix))
+        .unwrap_or(&input);
+        let name = name.strip_prefix("the ").unwrap_or(name);
+        normalize_report_alias(name.strip_suffix(" report").unwrap_or(name))
+    };
+    let requester = Requester::Report { user_id, channel };
+    if let Some(alias) = &alias
+        && let Some(prompt) = app.db.report_prompt(alias).await?
+    {
+        return answer_report(app, attempt, &prompt, requester)
+            .await
+            .map(Some);
+    }
+    if !list && explicit.is_none() {
+        return Ok(None);
+    }
+    let all = app.db.report_aliases().await?;
+    if all.is_empty() {
+        return Ok(Some("There are no saved report prompts yet.".into()));
+    }
+    let matches: Vec<_> = alias
+        .iter()
+        .flat_map(|alias| all.iter().filter(move |name| name.starts_with(alias)))
+        .collect();
+    if let [matched] = matches.as_slice()
+        && let Some(prompt) = app.db.report_prompt(matched).await?
+    {
+        return answer_report(app, attempt, &prompt, requester)
+            .await
+            .map(Some);
+    }
+    let heading = if list {
+        "Saved reports"
+    } else if matches.is_empty() {
+        "No match. Saved reports"
+    } else {
+        "Which report did you mean?"
+    };
+    let aliases = if matches.is_empty() {
+        all.iter().collect()
+    } else {
+        matches
+    };
+    let choices = aliases
+        .iter()
+        .map(|name| format!("- `report {name}`"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(format!("**{heading}**\n{choices}")))
+}
+
+async fn answer_report(
+    app: &App,
+    attempt: &Attempt,
+    prompt: &str,
+    requester: Requester,
+) -> Result<String> {
+    let text = app.answer(attempt, prompt, requester).await?;
+    if let Some(reason) = no_post_reason(&text) {
+        return Ok(if reason.is_empty() {
+            "Report skipped.".into()
+        } else {
+            format!("Report skipped. {reason}")
+        });
+    }
+    Ok(text)
 }
 
 pub async fn finish(app: &App, id: i64, failure: Option<&'static str>) {

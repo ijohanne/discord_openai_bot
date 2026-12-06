@@ -819,9 +819,10 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
             .route("/mcp", post(mcp).with_state(Arc::clone(&fixture)))
             .route("/responses", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer synthetic-openai-credential");
-                assert!(body["instructions"].as_str().unwrap().contains("scheduled channel update with no Discord identity"));
+                let context = body["instructions"].as_str().unwrap();
+                assert!(context.contains("scheduled channel update with no Discord identity") || context.contains("read-only report in a permitted guild channel"));
                 let input = body["input"][0]["content"].as_str().unwrap();
-                assert!(matches!(input, "Write a league update." | "Preview an edited update."));
+                assert!(input.starts_with("Write a league update.") || matches!(input, "Preview an edited update." | "Check weekly readiness."));
                 assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                 assert_eq!(body["tools"][0]["name"], "lookup_1");
                 if body["input"].as_array().unwrap().len() == 1 {
@@ -831,7 +832,11 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
                 assert_eq!(body["input"][2]["call_id"], "lookup");
                 assert_eq!(body["input"][2]["output"], "{\"status\":\"active-mock-result\"}");
                 let title = if input == "Preview an edited update." { "Edited league news" } else { "League news @everyone" };
-                let text = format!("| Update | Result |\n| --- | --- |\n| {title} | Ada is active |");
+                let text = if input == "Check weekly readiness." {
+                    "NO_POST: The current snapshot is pending.".to_owned()
+                } else {
+                    format!("| Update | Result |\n| --- | --- |\n| {title} | Ada is active |")
+                };
                 Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":150,"output_tokens":10},
                     "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}))
             }))
@@ -920,14 +925,16 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     )
     .send().await.unwrap().text().await.unwrap();
     assert!(invalid_target.contains("The scheduled target channel was removed"));
-    let new_preview = preview(
-        "csrf=form-token&action=preview&id=0&revision=0&target=1%3A2&name=Draft+update&weekdays=0&hours=4&enabled=1&prompt=Write+a+league+update.".into(),
-    )
+    let extra_prompt = "Add context for the weekly report. ".repeat(110);
+    let new_preview = preview(format!(
+        "csrf=form-token&action=preview&id=0&revision=0&target=1%3A2&name=Draft+update&weekdays=0&hours=4&start_time=08%3A00&enabled=1&prompt=Write+a+league+update.+{extra_prompt}",
+    ))
     .send().await.unwrap().text().await.unwrap();
     assert!(new_preview.contains("id=\"schedule-preview-0\""));
     assert!(new_preview.contains("Dashboard only · updates"));
     assert!(new_preview.contains("Update: **League news @everyone** · Result: Ada is active"));
     assert!(new_preview.contains("value=\"Draft update\""));
+    assert!(new_preview.contains("name=\"start_time\" type=\"time\" value=\"08:00\""));
     assert!(app.db.schedules().await.unwrap().is_empty());
     assert!(deliveries.lock().unwrap().is_empty());
 
@@ -942,6 +949,7 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
         name: "Weekly report".into(),
         target,
         prompt: "Write a league update.".into(),
+        report_alias: None,
         recurrence,
         next_at: None,
     };
@@ -998,9 +1006,104 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     );
     assert!(schedules[0].1.is_none());
     assert_eq!(schedules[1].1.as_ref().unwrap().status, "completed");
-    let calls = fixture.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert!(calls.iter().all(|call| call["name"] == "lookup"));
+    {
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|call| call["name"] == "lookup"));
+    }
+    for (schedule, _) in schedules {
+        assert!(
+            app.db
+                .remove_schedule(schedule.id, schedule.revision)
+                .await
+                .unwrap()
+        );
+    }
+    let post_form = |path: &str, body: &'static str| {
+        client
+            .post(format!("{admin_url}{path}"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+    };
+    let created = post_form(
+        "/reports",
+        "csrf=form-token&action=create&alias=Weekly+Report&prompt=Write+a+league+update.",
+    )
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(created.contains("Report prompt created."));
+    app.db
+        .set_channel_replies(&app.config, target, true)
+        .await
+        .unwrap();
+    let message = 8120;
+    let attempt = app.db.begin_reply(message).await.unwrap().unwrap();
+    crate::discord::process(
+        &app,
+        attempt,
+        (Some(1), 2),
+        message,
+        "report WEEKLY".into(),
+        Requester::Discord {
+            user_id: 101,
+            channel: Some(target),
+        },
+    )
+    .await;
+    assert_eq!(deliveries.lock().unwrap().len(), 2);
+
+    let created = post_form("/schedules", "csrf=form-token&action=save&id=0&revision=0&name=Named+report&target=1%3A2&report_alias=weekly-report&weekdays=0&hours=4&start_time=05%3A15&enabled=1")
+        .send().await.unwrap().text().await.unwrap();
+    assert!(created.contains("Schedule created."));
+    assert!(created.contains("Start 05:15 UTC"));
+    let next = app
+        .db
+        .schedules()
+        .await
+        .unwrap()
+        .remove(0)
+        .0
+        .next_at
+        .unwrap();
+    assert_eq!(
+        DateTime::from_timestamp(next, 0)
+            .unwrap()
+            .format("%H:%M")
+            .to_string(),
+        "05:15"
+    );
+    assert!(!app.db.remove_report_prompt("weekly-report").await.unwrap());
+    assert!(
+        app.db
+            .save_report_prompt("weekly-report", "Check weekly readiness.", false)
+            .await
+            .unwrap()
+    );
+    let no_post = preview(
+        "csrf=form-token&action=preview&id=0&revision=0&target=1%3A2&report_alias=weekly-report"
+            .into(),
+    )
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(no_post.contains("This run would skip posting."));
+    assert!(no_post.contains("The current snapshot is pending."));
+    assert_eq!(app.db.schedules().await.unwrap()[0].0.next_at, Some(next));
+    execute_next(&app, DateTime::from_timestamp(next, 0).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(deliveries.lock().unwrap().len(), 2);
+    let after_run = app.db.schedules().await.unwrap().remove(0);
+    assert_eq!(after_run.0.next_at, Some(next + 4 * 3600));
+    assert!(after_run.1.unwrap().skipped);
 }
 
 #[tokio::test]
@@ -1017,7 +1120,8 @@ async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
         .await
         .unwrap();
     sqlx::raw_sql(
-        "ALTER TABLE schedules DROP COLUMN interval_hours;
+        "ALTER TABLE schedules DROP COLUMN interval_start_minute;
+         ALTER TABLE schedules DROP COLUMN interval_hours;
          INSERT INTO schedules (name, guild_id, channel_id, prompt, weekdays, minute)
          VALUES ('Existing Monday update', '1', '2', 'Report', 1, 540);",
     )
@@ -1049,7 +1153,11 @@ async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
     let now = DateTime::parse_from_rfc3339("2026-12-07T09:30:00Z")
         .unwrap()
         .with_timezone(&Utc);
-    let interval = Recurrence::Hourly(6.try_into().unwrap());
+    let hours = 6.try_into().unwrap();
+    let interval = Recurrence::Hourly {
+        hours,
+        start_minute: None,
+    };
     let six_hours = 6 * 3600;
     let first = interval.next_after(now);
     assert_eq!(first, now.timestamp() + six_hours);
@@ -1058,6 +1166,7 @@ async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
         name: "Six-hour update".into(),
         target,
         prompt: "Report".into(),
+        report_alias: None,
         recurrence: interval,
         next_at: Some(first),
         revision: 0,
@@ -1074,7 +1183,9 @@ async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
     );
     let late = DateTime::from_timestamp(first + 2 * six_hours + 120, 0).unwrap();
     let run = db.claim_schedule(late).await.unwrap().unwrap();
-    assert!(matches!(run.schedule.recurrence, Recurrence::Hourly(hours) if hours.get() == 6));
+    assert!(
+        matches!(run.schedule.recurrence, Recurrence::Hourly { hours, start_minute: None } if hours.get() == 6)
+    );
     assert!(db.claim_schedule(late).await.unwrap().is_none());
     let saved = db.schedules().await.unwrap().remove(1).0;
     let next = first + 3 * six_hours;
@@ -1103,6 +1214,44 @@ async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
     assert_eq!(
         db.schedules().await.unwrap().remove(1).0.next_at,
         draft.next_at
+    );
+
+    let start = Recurrence::Hourly {
+        hours,
+        start_minute: Some(540),
+    };
+    let tomorrow = now.timestamp() + 23 * 3600 + 30 * 60;
+    assert_eq!(start.next_after(now), tomorrow);
+    assert_eq!(
+        start.next_after(now - chrono::Duration::hours(1)),
+        tomorrow - 86_400
+    );
+    draft.revision += 1;
+    draft.recurrence = start;
+    draft.next_at = Some(tomorrow);
+    assert!(db.save_schedule(&config, &draft).await.unwrap());
+    let aligned = db.schedules().await.unwrap().remove(1).0;
+    assert_eq!(aligned.next_at, Some(tomorrow));
+    assert!(matches!(
+        aligned.recurrence,
+        Recurrence::Hourly {
+            start_minute: Some(540),
+            ..
+        }
+    ));
+    assert!(
+        db.claim_schedule(DateTime::from_timestamp(tomorrow, 0).unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    draft.revision = aligned.revision;
+    draft.prompt = "Edited report".into();
+    draft.next_at = Some(tomorrow + 86_400);
+    assert!(db.save_schedule(&config, &draft).await.unwrap());
+    assert_eq!(
+        db.schedules().await.unwrap().remove(1).0.next_at,
+        Some(tomorrow + six_hours)
     );
 }
 

@@ -167,12 +167,34 @@ impl Db {
         };
         sqlx::raw_sql(schema).execute(&mut *tx).await.db()?;
         if self.backend == DatabaseBackend::Sqlite {
-            let exists: i64 = query_scalar(
-                "SELECT CASE WHEN EXISTS(SELECT 1 FROM pragma_table_info('schedules') WHERE name='interval_hours') THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END",
-            ).fetch_one(&mut *tx).await.db()?;
-            if exists == 0 {
-                query("ALTER TABLE schedules ADD COLUMN interval_hours INTEGER CHECK(interval_hours BETWEEN 1 AND 65535)")
-                    .execute(&mut *tx).await.db()?;
+            for (table, column, alter) in [
+                (
+                    "schedules",
+                    "interval_hours",
+                    "ALTER TABLE schedules ADD COLUMN interval_hours INTEGER CHECK(interval_hours BETWEEN 1 AND 65535)",
+                ),
+                (
+                    "schedules",
+                    "interval_start_minute",
+                    "ALTER TABLE schedules ADD COLUMN interval_start_minute INTEGER CHECK(interval_start_minute BETWEEN 0 AND 1439)",
+                ),
+                (
+                    "schedules",
+                    "report_alias",
+                    "ALTER TABLE schedules ADD COLUMN report_alias TEXT REFERENCES report_prompts(alias)",
+                ),
+                (
+                    "scheduled_runs",
+                    "skipped",
+                    "ALTER TABLE scheduled_runs ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0 CHECK(skipped IN (0,1))",
+                ),
+            ] {
+                let exists: i64 = query_scalar(
+                    "SELECT CASE WHEN EXISTS(SELECT 1 FROM pragma_table_info($1) WHERE name=$2) THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END",
+                ).bind(table).bind(column).fetch_one(&mut *tx).await.db()?;
+                if exists == 0 {
+                    query(alter).execute(&mut *tx).await.db()?;
+                }
             }
         }
         query("INSERT INTO prompt_versions (id, body, published_at) VALUES (1,$1,$2) ON CONFLICT(id) DO NOTHING")

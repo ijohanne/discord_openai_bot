@@ -17,24 +17,37 @@ pub enum Requester {
         user_id: u64,
         channel: Option<ChannelKey>,
     },
+    Report {
+        user_id: u64,
+        channel: Option<ChannelKey>,
+    },
 }
 
 impl Requester {
     pub fn user_id(self) -> Option<String> {
         match self {
             Self::Preview | Self::Scheduled(_) => None,
-            Self::Discord { user_id, .. } => Some(user_id.to_string()),
+            Self::Discord { user_id, .. } | Self::Report { user_id, .. } => {
+                Some(user_id.to_string())
+            }
         }
     }
 
     pub fn direct(self) -> bool {
-        matches!(self, Self::Discord { channel: None, .. })
+        matches!(
+            self,
+            Self::Discord { channel: None, .. } | Self::Report { channel: None, .. }
+        )
+    }
+
+    pub fn report(self) -> bool {
+        matches!(self, Self::Report { .. })
     }
 
     pub fn channel(self) -> Option<ChannelKey> {
         match self {
             Self::Scheduled(channel) => Some(channel),
-            Self::Discord { channel, .. } => channel,
+            Self::Discord { channel, .. } | Self::Report { channel, .. } => channel,
             Self::Preview => None,
         }
     }

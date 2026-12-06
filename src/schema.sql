@@ -112,6 +112,11 @@ CREATE TABLE IF NOT EXISTS dm_tool_grants (
     PRIMARY KEY (connection, tool)
 );
 
+CREATE TABLE IF NOT EXISTS report_prompts (
+    alias TEXT PRIMARY KEY,
+    prompt TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -122,12 +127,15 @@ CREATE TABLE IF NOT EXISTS schedules (
     minute INTEGER NOT NULL CHECK(minute BETWEEN 0 AND 1439),
     next_at INTEGER,
     revision INTEGER NOT NULL DEFAULT 1,
-    interval_hours INTEGER CHECK(interval_hours BETWEEN 1 AND 65535)
+    interval_hours INTEGER CHECK(interval_hours BETWEEN 1 AND 65535),
+    interval_start_minute INTEGER CHECK(interval_start_minute BETWEEN 0 AND 1439),
+    report_alias TEXT REFERENCES report_prompts(alias)
 );
 
 CREATE TABLE IF NOT EXISTS scheduled_runs (
     attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
     schedule INTEGER NOT NULL,
     due_at INTEGER NOT NULL,
+    skipped INTEGER NOT NULL DEFAULT 0 CHECK(skipped IN (0,1)),
     UNIQUE (schedule, due_at)
 );

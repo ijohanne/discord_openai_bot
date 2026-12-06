@@ -55,6 +55,7 @@ pub fn router(app: Arc<App>) -> Router {
             get(delivery::page).post(delivery::channel_action),
         )
         .route("/schedules", axum::routing::post(delivery::schedule_action))
+        .route("/reports", axum::routing::post(delivery::report_action))
         .route(
             "/schedules/preview",
             axum::routing::post(delivery::schedule_preview),

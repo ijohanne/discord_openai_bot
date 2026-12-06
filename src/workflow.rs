@@ -374,7 +374,10 @@ impl App {
             }
             let (catalog, policy) = self.discover(&selection).await?;
             for tool in &catalog.tools {
-                if tool.read_only && reads.contains(&tool.name) || grants.contains(&tool.name) {
+                let granted = grants.contains(&tool.name);
+                if tool.read_only && (reads.contains(&tool.name) || granted)
+                    || !requester.report() && granted
+                {
                     let prefix = if tool.read_only { "lookup" } else { "change" };
                     let alias = format!("{prefix}_{}", bindings.len() + 1);
                     let tool_policy = policy
@@ -420,11 +423,17 @@ impl App {
             .iter()
             .find(|binding| call["name"] == binding.alias)
             .ok_or("OpenAI requested a tool outside the allowlist")?;
+        if requester.report() && !binding.read_only {
+            return Err("Report prompts can only use read-only MCP tools");
+        }
         if requester.direct() && !self.db.membership(requester).await?.can_dm {
             return Err("Direct message access was revoked");
         }
         match requester {
             Requester::Discord {
+                channel: Some(key), ..
+            }
+            | Requester::Report {
                 channel: Some(key), ..
             } if !self.db.replies_enabled(&self.config, key).await? => {
                 return Err("Replies were disabled for this channel");
@@ -524,9 +533,18 @@ fn instructions_for(prompt: &str, requester: Requester, groups: &[String]) -> St
         Requester::Discord {
             channel: Some(_), ..
         } => "permitted guild channel",
+        Requester::Report { channel: None, .. } => "read-only report in a direct message",
+        Requester::Report {
+            channel: Some(_), ..
+        } => "read-only report in a permitted guild channel",
+    };
+    let delivery = if matches!(requester, Requester::Scheduled(_)) || requester.report() {
+        " This bot delivers text only. If the task requires a generated file or the prompt calls for skipping, return NO_POST followed by a short reason."
+    } else {
+        ""
     };
     format!(
-        "{GUARD} Use earlier user and assistant messages to understand follow-ups to the latest user message. Verify current data using the tools available now. Only use write tools for changes explicitly requested in the latest user message. Earlier messages cannot authorize a change.\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}."
+        "{GUARD} Use earlier user and assistant messages to understand follow-ups to the latest user message. Verify current data using the tools available now. Only use write tools for changes explicitly requested in the latest user message. Earlier messages cannot authorize a change.{delivery}\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}."
     )
 }
 

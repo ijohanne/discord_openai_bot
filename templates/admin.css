@@ -200,7 +200,11 @@ button[aria-disabled="true"] { cursor: progress; }
 .delivery-layout > .panel { margin-top: 0; }
 .schedule-meta { display: grid; gap: .2rem; margin: .25rem 0 0 1rem; color: var(--muted); font-size: .87rem; overflow-wrap: anywhere; }
 .delivery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; width: 100%; }
-.delivery-fields > div { display: grid; align-content: start; gap: .6rem; }
+.delivery-fields > div { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: .6rem; min-width: 0; }
+.delivery-fields select, .schedule-report, .schedule-target { min-height: 2.75rem; }
+.delivery-fields:has(option[value="0"]:checked) .schedule-repeat, .schedule-start-hint { grid-column: 1 / -1; }
+.schedule-start-hint { margin: 0; color: var(--muted); font-size: .84rem; }
+.form-section:has(.schedule-report option:checked:not([value=""])) .schedule-custom { display: none; }
 .delivery-fields:not(:has(option[value="0"]:checked)) .schedule-by-hours,
 .delivery-fields:has(option[value="0"]:checked) .schedule-at-time { display: none; }
 .delivery-add > summary { font-weight: 650; }
@@ -208,6 +212,7 @@ button[aria-disabled="true"] { cursor: progress; }
 .schedule-actions { display: flex; flex-wrap: wrap; gap: .55rem; }
 @media (min-width: 62.01rem) {
   .prompt-layout.delivery-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
+  .delivery-layout > .report-prompts { grid-column: 2; }
 }
 .tool-type { display: block; margin-top: .22rem; }
 .tool-type.warning { color: var(--warning); }

@@ -6,14 +6,14 @@
   <label for="schedule-name-{{ editor.id }}">Update name</label>
   <input id="schedule-name-{{ editor.id }}" name="name" value="{{ editor.name }}" maxlength="80" required>
   <label for="schedule-target-{{ editor.id }}">Target channel</label>
-  <select id="schedule-target-{{ editor.id }}" name="target" required>
+  <select id="schedule-target-{{ editor.id }}" class="schedule-target" name="target" required>
     <option value="">Select a channel</option>
     {% for channel in channels %}
     <option value="{{ channel.id }}" {% if channel.id == editor.target %}selected{% endif %}>{{ channel.name }} · {{ channel.channel }}</option>
     {% endfor %}
   </select>
   <div class="delivery-fields">
-    <div>
+    <div class="schedule-repeat">
       <label for="schedule-repeat-{{ editor.id }}">Repeat</label>
       <select id="schedule-repeat-{{ editor.id }}" name="weekdays">
         {% for (day_mask, label) in repeats %}
@@ -27,12 +27,26 @@
       <input id="schedule-time-{{ editor.id }}" name="time" type="time" value="{{ editor.time }}">
     </div>
     <div class="schedule-by-hours">
-      <label for="schedule-hours-{{ editor.id }}">Hours between posts</label>
+      <label for="schedule-hours-{{ editor.id }}">Interval (hours)</label>
       <input id="schedule-hours-{{ editor.id }}" name="hours" value="{{ editor.hours }}" inputmode="numeric" maxlength="5" autocomplete="off">
     </div>
+    <div class="schedule-by-hours">
+      <label for="schedule-start-{{ editor.id }}">Start time (UTC)</label>
+      <input id="schedule-start-{{ editor.id }}" name="start_time" type="time" value="{{ editor.start_time }}" aria-describedby="schedule-start-hint-{{ editor.id }}">
+    </div>
+    <p class="schedule-by-hours schedule-start-hint" id="schedule-start-hint-{{ editor.id }}">First run at the next occurrence of this time. Leave blank to start after one interval.</p>
   </div>
-  <label for="schedule-prompt-{{ editor.id }}">Prompt</label>
-  <textarea id="schedule-prompt-{{ editor.id }}" name="prompt" rows="4" maxlength="3000" required>{{ editor.prompt }}</textarea>
+  {% if !reports.is_empty() %}
+  <label for="schedule-report-{{ editor.id }}">Prompt source</label>
+  <select id="schedule-report-{{ editor.id }}" class="schedule-report" name="report_alias">
+    <option value="">Custom prompt</option>
+    {% for report in reports %}
+    <option value="{{ report.alias }}" {% if editor.report_alias == report.alias %}selected{% endif %}>{{ report.alias }}</option>
+    {% endfor %}
+  </select>
+  {% endif %}
+  <label class="schedule-custom" for="schedule-prompt-{{ editor.id }}">Prompt</label>
+  <textarea class="schedule-custom" id="schedule-prompt-{{ editor.id }}" name="prompt" rows="4" maxlength="{{ max_schedule_prompt }}">{{ editor.prompt }}</textarea>
   <label class="check"><input type="checkbox" name="enabled" value="1" {% if editor.enabled %}checked{% endif %}> Run on schedule</label>
 {% endmacro %}
 {% macro schedule_actions(editor, save_label) %}
@@ -47,7 +61,7 @@
   <section class="preview schedule-preview" id="schedule-preview-{{ editor.id }}" aria-labelledby="schedule-preview-heading-{{ editor.id }}" tabindex="-1">
     <h3 id="schedule-preview-heading-{{ editor.id }}">Preview</h3>
     {% match result %}
-    {% when Ok with (messages) %}
+    {% when Ok with (PreviewOutput::Messages(messages)) %}
       <p class="schedule-preview-meta">Dashboard only{% for channel in channels %}{% if channel.id == editor.target %} · {{ channel.name }}{% endif %}{% endfor %}</p>
       {% if messages.is_empty() %}
       <p>No message text was generated.</p>
@@ -55,6 +69,9 @@
       {% for message in messages %}
       <div class="schedule-preview-message">{{ message }}</div>
       {% endfor %}
+    {% when Ok with (PreviewOutput::Skip(reason)) %}
+      <p class="schedule-preview-meta">This run would skip posting.</p>
+      {% if !reason.is_empty() %}<div class="schedule-preview-message">{{ reason }}</div>{% endif %}
     {% when Err with (reason) %}
       <p class="warn-text" role="alert">{{ reason }}</p>
     {% endmatch %}
@@ -169,6 +186,40 @@
       {% call schedule_preview(new_schedule) %}
     </details>
     {% endif %}
+  </section>
+  <section class="panel report-prompts" id="report-prompts" aria-labelledby="report-prompts-heading">
+    <header class="panel-head"><div><h2 id="report-prompts-heading">Report prompts</h2><p>Reuse a prompt in a schedule or ask for it in Discord with <code>report &lt;alias&gt;</code>.</p></div></header>
+    {% for report in reports %}
+    <details class="connection" {% if report.open %}open{% endif %}>
+      <summary><span class="group-name">{{ report.alias }}</span></summary>
+      <form class="form-section group-edit" method="post" action="/reports#report-prompts">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="alias" value="{{ report.alias }}">
+        <label for="report-prompt-{{ report.alias }}">Prompt</label>
+        <textarea id="report-prompt-{{ report.alias }}" name="prompt" rows="6" maxlength="{{ max_schedule_prompt }}" required>{{ report.prompt }}</textarea>
+        <button name="action" value="save">Save report prompt</button>
+      </form>
+      <details class="remove group-remove">
+        <summary>Remove report prompt</summary>
+        <form method="post" action="/reports#report-prompts">
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <input type="hidden" name="alias" value="{{ report.alias }}">
+          <button class="danger" name="action" value="remove">Remove {{ report.alias }}</button>
+        </form>
+      </details>
+    </details>
+    {% endfor %}
+    <details class="connection delivery-add" {% if new_report.open %}open{% endif %}>
+      <summary>Create a report prompt</summary>
+      <form class="form-section group-edit" method="post" action="/reports#report-prompts">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <label for="new-report-alias">Alias</label>
+        <input id="new-report-alias" name="alias" value="{{ new_report.alias }}" placeholder="weekly-standings" maxlength="32" autocapitalize="none" required>
+        <label for="new-report-prompt">Prompt</label>
+        <textarea id="new-report-prompt" name="prompt" rows="6" maxlength="{{ max_schedule_prompt }}" required>{{ new_report.prompt }}</textarea>
+        <button class="primary" name="action" value="create">Create report prompt</button>
+      </form>
+    </details>
   </section>
 </div>
 {% endblock %}

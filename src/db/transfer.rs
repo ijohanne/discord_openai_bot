@@ -44,12 +44,13 @@ const TABLES: &[(&str, &str, bool)] = &[
         false,
     ),
     ("dm_tool_grants", "connection,tool", false),
+    ("report_prompts", "alias,prompt", false),
     (
         "schedules",
-        "id,name,guild_id,channel_id,prompt,weekdays,minute,next_at,revision,interval_hours",
+        "id,name,guild_id,channel_id,prompt,weekdays,minute,next_at,revision,interval_hours,interval_start_minute,report_alias",
         true,
     ),
-    ("scheduled_runs", "attempt,schedule,due_at", false),
+    ("scheduled_runs", "attempt,schedule,due_at,skipped", false),
 ];
 
 impl Db {
@@ -144,8 +145,14 @@ async fn copy_table(
         .split(',')
         .map(|column| {
             if !source_columns.iter().any(|source| source == column) {
-                if column == "interval_hours" {
-                    return Ok("'interval_hours',NULL".to_owned());
+                if column == "skipped" {
+                    return Ok("'skipped',0".into());
+                }
+                if matches!(
+                    column,
+                    "interval_hours" | "interval_start_minute" | "report_alias"
+                ) {
+                    return Ok(format!("'{column}',NULL"));
                 }
                 return Err("A table in the SQLite snapshot is missing required columns");
             }
