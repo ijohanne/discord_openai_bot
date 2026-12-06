@@ -127,14 +127,27 @@ The bot supports MCP Streamable HTTP revisions 2025-03-26 through 2025-11-25 for
 ## Discord groups and tool access
 
 1. In **Discord groups**, create a group, such as `point-editors`. Choose a Discord server and search for members by username or server nickname. The dashboard saves member IDs and looks up their names through Discord. Use **Edit member IDs manually** for users you already know by ID. Enable **Allow members to DM the bot** if the group should be able to start one-to-one conversations. Guild messages still require a direct mention in an allowed channel.
-2. In **MCP connections**, test the server and choose **Grant to group** beside the exact tool, then select the group. A tool with a write-capable or missing read-only annotation requires a group grant by default. Write access also requires a provider credential with the corresponding permission. For a tool reserved for specific groups, leave **Enable for everyone** off.
+2. In **MCP connections**, test the server and choose **Add access** beside a tool. Read-only tools support grants for everyone, direct messages, saved channels, and groups. Grants are additive. Remove an existing **Everyone** grant to restrict a tool to specific targets. People still need DM permission from a Discord group to start a direct conversation. A tool with a write-capable or missing read-only annotation requires a group grant by default and a provider credential with the corresponding permission.
 3. Use `{{discord_groups}}` in the system prompt to insert the requester’s verified group names as a JSON list. For example, “For members of point-editors, use the points tool when explicitly asked to change points.” Rust independently checks membership and the saved grant before calling a group-only tool. Administrators can revoke a grant or update the roster from the dashboard.
+
+**Export access JSON** downloads one connection’s grant policy and reference lists of saved channels, groups, and discoverable tools. The file contains no credentials, member rosters, or messages. To edit or restore the policy, use **Import access JSON** on the matching connection. A version 1 document has `connection` and `grants` fields. Each grant names a `tool` and a `scope` with one of these shapes:
+
+```json
+[
+  {"type":"everyone"},
+  {"type":"direct_messages"},
+  {"type":"channel","guild_id":"111","channel_id":"222"},
+  {"type":"group","name":"point-editors"}
+]
+```
+
+Import validates the tool catalog and access targets before replacing the connection’s grants as a single transaction. An empty `grants` array clears that connection’s access.
 
 ## Channels and scheduled updates
 
 - In **Channels & updates**, choose a Discord server and a text or announcement channel the bot can see. Set **Enable replies** or **Disable replies** on each saved channel. Replies still require a direct mention of the bot. To allow mentions in a thread, choose **Enter channel IDs manually** and enter its server and thread IDs. Channels from the deployment configuration start with replies enabled, and dashboard toggles apply immediately and persist in the database.
 - Create an update with a prompt, target channel, and repeat interval. Choose a UTC time for daily, weekday, or weekly posts, or select **Every N hours**. Hourly intervals start one interval after enabling and keep their timing when you edit the prompt or target. Clear **Run on schedule** and save to pause an update. You can schedule posts in channels with mention replies disabled.
-- An update uses its own prompt, the active system prompt, and the read-only MCP tools enabled for everyone. The bot verifies that the target belongs to the saved server and posts with mentions suppressed. The latest outcome is shown on the schedule, and **Usage** records the active prompt version and API token usage.
+- An update uses its own prompt, the active system prompt, and read-only MCP tools granted to everyone or its target channel. The bot verifies that the target belongs to the saved server and posts with mentions suppressed. The latest outcome is shown on the schedule, and **Usage** records the active prompt version and API token usage.
 - The scheduler can pick up an update within ten minutes of its scheduled time after a restart. Older occurrences are skipped, and the database records each scheduled time once.
 
 ## Usage and prompts

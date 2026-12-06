@@ -104,7 +104,10 @@ async fn permitted_input(
     }
     let requester = Requester::Discord {
         user_id: message.author.id.get(),
-        direct: message.guild_id.is_none(),
+        channel: message.guild_id.map(|guild| ChannelKey {
+            guild: guild.get(),
+            channel: message.channel_id.get(),
+        }),
     };
     let input = match message.guild_id {
         Some(guild) => {

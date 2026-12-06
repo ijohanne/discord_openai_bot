@@ -237,8 +237,8 @@ impl Config {
             {
                 return Err("Each MCP endpoint requires its own MCP_ credential name");
             }
-            if endpoint.tools.is_empty() || endpoint.tools.len() > 16 {
-                return Err("Specify one to sixteen reviewed tools per MCP endpoint");
+            if endpoint.tools.is_empty() {
+                return Err("Specify at least one reviewed tool per MCP endpoint");
             }
             for (name, policy) in &endpoint.tools {
                 if name.is_empty()

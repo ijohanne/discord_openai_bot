@@ -17,14 +17,15 @@ let
   );
   proxyTls = proxy.enableACME || proxy.useACMEHost != null;
   publicUrl = "https://${domain}/";
-  proxyLocation = {
+  proxyLocation = bodySize: {
     proxyPass = "http://${adminBind}";
     recommendedProxySettings = true;
     extraConfig = ''
-      client_max_body_size 48k;
+      client_max_body_size ${bodySize};
       proxy_read_timeout 200s;
     '';
   };
+  defaultProxyLocation = proxyLocation "48k";
 in {
   options.services.discord-ai-bot = {
     enable = lib.mkEnableOption "the Discord AI mention bot";
@@ -127,9 +128,10 @@ in {
       virtualHosts.${domain} = {
         inherit (proxy) enableACME;
         forceSSL = proxyTls;
-        locations."/" = proxyLocation;
-        locations."= /mcp/oauth/callback" = proxyLocation // {
-          extraConfig = proxyLocation.extraConfig + ''
+        locations."/" = defaultProxyLocation;
+        locations."= /mcp/policy" = proxyLocation "4m";
+        locations."= /mcp/oauth/callback" = defaultProxyLocation // {
+          extraConfig = defaultProxyLocation.extraConfig + ''
             # The callback query contains a short-lived authorization code.
             access_log off;
             error_log /dev/null;

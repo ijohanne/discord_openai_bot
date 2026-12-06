@@ -294,7 +294,11 @@ async fn deliver(app: &App, run: &ScheduleRun) -> Result<()> {
         return Err("The schedule was paused or changed");
     }
     let text = app
-        .answer(&run.attempt, &schedule.prompt, Requester::Scheduled)
+        .answer(
+            &run.attempt,
+            &schedule.prompt,
+            Requester::Scheduled(schedule.target),
+        )
         .await?;
     if !app.db.schedule_is_current(schedule).await?
         || !app.db.channel_exists(&app.config, schedule.target).await?

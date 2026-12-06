@@ -290,15 +290,15 @@ impl App {
             let Some(selection) = self.db.selection(&name).await? else {
                 continue;
             };
+            let mut reads = self.db.context_tools(&name, requester).await?;
+            reads.extend(selection.tools.iter().cloned());
             let grants = self.db.granted_tools(&name, requester).await?;
-            if selection.tools.is_empty() && grants.is_empty() {
+            if reads.is_empty() && grants.is_empty() {
                 continue;
             }
             let (catalog, policy) = self.discover(&selection).await?;
             for tool in &catalog.tools {
-                if tool.read_only && selection.tools.contains(&tool.name)
-                    || grants.contains(&tool.name)
-                {
+                if tool.read_only && reads.contains(&tool.name) || grants.contains(&tool.name) {
                     let prefix = if tool.read_only { "lookup" } else { "change" };
                     let alias = format!("{prefix}_{}", bindings.len() + 1);
                     let tool_policy = policy
@@ -322,8 +322,7 @@ impl App {
                     });
                 }
             }
-            if selection
-                .tools
+            if reads
                 .iter()
                 .any(|name| !catalog.tools.iter().any(|tool| &tool.name == name))
             {
@@ -348,6 +347,17 @@ impl App {
         if requester.direct() && !self.db.membership(requester).await?.can_dm {
             return Err("Direct message access was revoked");
         }
+        match requester {
+            Requester::Discord {
+                channel: Some(key), ..
+            } if !self.db.replies_enabled(&self.config, key).await? => {
+                return Err("Replies were disabled for this channel");
+            }
+            Requester::Scheduled(key) if !self.db.channel_exists(&self.config, key).await? => {
+                return Err("The scheduled target channel was removed");
+            }
+            _ => {}
+        }
         let selection = self
             .db
             .selection(&binding.connection)
@@ -361,8 +371,14 @@ impl App {
                         == binding.dashboard_id.as_ref()
             })
             .ok_or("The MCP connection changed during the reply")?;
-        let all_users = binding.read_only && selection.tools.contains(&binding.tool);
-        if !all_users
+        let context_allowed = binding.read_only
+            && (selection.tools.contains(&binding.tool)
+                || self
+                    .db
+                    .context_tools(&binding.connection, requester)
+                    .await?
+                    .contains(&binding.tool));
+        if !context_allowed
             && !self
                 .db
                 .granted_tools(&binding.connection, requester)
@@ -427,9 +443,11 @@ fn instructions_for(prompt: &str, requester: Requester, groups: &[String]) -> St
     let prompt = prompt.replace("{{discord_groups}}", &groups);
     let context = match requester {
         Requester::Preview => "prompt test with no Discord identity",
-        Requester::Scheduled => "scheduled channel update with no Discord identity",
-        Requester::Discord { direct: true, .. } => "direct message",
-        Requester::Discord { direct: false, .. } => "permitted guild channel",
+        Requester::Scheduled(_) => "scheduled channel update with no Discord identity",
+        Requester::Discord { channel: None, .. } => "direct message",
+        Requester::Discord {
+            channel: Some(_), ..
+        } => "permitted guild channel",
     };
     format!(
         "{GUARD} Write tools may only be used for changes the Discord user explicitly requested.\n\n{prompt}\n\nVerified request context: {context}. Verified Discord groups: {groups}."

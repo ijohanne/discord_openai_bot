@@ -215,7 +215,26 @@ button[aria-disabled="true"] { cursor: progress; }
 .tool-access > * + * { margin-top: .45rem; }
 .general-access, .tool-grant { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .tool-grant { margin-top: .45rem; }
-.tool-grant select { flex: 1 1 8rem; }
+.tool-grant .discord-select { flex: 1 1 10rem; min-width: 0; }
+.general-access span, .tool-table th { overflow-wrap: anywhere; }
+.tool-search, .policy-import { display: grid; align-items: start; gap: .55rem; }
+.tool-search { max-width: 22rem; margin-block: .8rem; }
+.tool-search[hidden], .tool-table tr[hidden] { display: none; }
+.tool-search small:empty { display: none; }
+.policy-controls { display: grid; justify-items: start; gap: .55rem; margin-block: .9rem; font-size: .87rem; }
+.policy-controls details { width: 100%; }
+.policy-import { margin-block-start: .65rem; max-width: 44rem; }
+.policy-import button { justify-self: start; }
+.policy-import textarea { font-family: var(--mono); }
+@media (max-width: 43rem) {
+  .tool-table { display: block; min-width: 0; }
+  .tool-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .tool-table tbody, .tool-table tbody tr, .tool-table tbody th, .tool-table tbody td { display: block; width: 100%; }
+  .tool-table tbody th { padding-block-start: .7rem; border-bottom: 0; }
+  .tool-table tbody td { padding-block-start: .15rem; }
+  .tool-grant select, .tool-search input, .policy-import textarea { font-size: 1rem; }
+  .tool-table button { min-block-size: 2.75rem; }
+}
 .prompt-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); align-items: start; gap: 1.25rem; }
 .prompt-work { min-width: 0; }
 .release { padding: .2rem 1.15rem .95rem; }

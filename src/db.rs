@@ -441,31 +441,6 @@ impl Db {
         }))
     }
 
-    pub async fn enable_tool(&self, name: &str, tool: &str, selection: &Selection) -> Result<()> {
-        let mut tx = self.transaction().await?;
-        let unavailable = "Connection changed or all sixteen tool slots are full.";
-        if !Self::same_connection(&mut tx, name, selection).await? {
-            return Err(unavailable);
-        }
-        query("INSERT INTO allowed_tools (connection, tool) SELECT $1,$2
-               WHERE (SELECT count(*) FROM allowed_tools WHERE connection=$1) < 16 ON CONFLICT DO NOTHING")
-            .bind(name).bind(tool).execute(&mut *tx).await.db()?;
-        let exists: i64 = query_scalar("SELECT CASE WHEN EXISTS(SELECT 1 FROM allowed_tools WHERE connection=$1 AND tool=$2) THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END")
-            .bind(name).bind(tool).fetch_one(&mut *tx).await.db()?;
-        tx.commit().await.db()?;
-        (exists != 0).then_some(()).ok_or(unavailable)
-    }
-
-    pub async fn disable_tool(&self, name: &str, tool: &str) -> Result<()> {
-        query("DELETE FROM allowed_tools WHERE connection=$1 AND tool=$2")
-            .bind(name)
-            .bind(tool)
-            .execute(&self.pool)
-            .await
-            .db()?;
-        Ok(())
-    }
-
     pub async fn remove_connection(&self, name: &str) -> Result<()> {
         query("DELETE FROM connections WHERE name=$1")
             .bind(name)

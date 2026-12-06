@@ -2,8 +2,137 @@
 {% block content %}
 <header class="page-head">
   <h1>MCP connections</h1>
-  <p>Enable read-only tools for everyone or grant tools to specific <a href="/groups">Discord groups</a>. Tools that may change data always require a group grant.</p>
+  <p>Set where the bot can use each tool. Read-only tools can be enabled in channels, in direct messages, or for everyone. Use <a href="/groups">Discord groups</a> to grant access by member. Tools that change data require a group grant.</p>
+  <p>Grants are additive. Remove Everyone to limit a tool to specific targets. Direct message grants apply to people already allowed to DM the bot.</p>
 </header>
+<section class="panel" aria-labelledby="connections-heading">
+  <header class="panel-head"><h2 id="connections-heading">Connections</h2></header>
+  {% if connections.is_empty() %}<p class="empty">Saved servers will appear here.</p>{% endif %}
+  {% for connection in connections %}
+  <article class="connection">
+    <div class="connection-head">
+      <div>
+        <h3>{{ connection.name }}</h3>
+        {% if connection.url.is_empty() %}<p class="warn-text">The saved endpoint is unavailable in this deployment.</p>
+        {% else %}<p class="endpoint"><code>{{ connection.url }}</code></p>{% endif %}
+      </div>
+      <form class="connection-actions" method="post" action="/mcp">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="connection" value="{{ connection.id }}">
+        {% if connection.oauth %}
+        <button {% if !connection.authorized %}class="primary"{% endif %} name="action" value="authorize" data-pending="Opening sign-in…" {% if connection.url.is_empty() %}disabled{% endif %}>{% if connection.authorized %}Authorize again{% else %}Authorize in browser{% endif %}</button>
+        {% endif %}
+        {% if connection.authorized %}
+        <button name="action" value="test" data-pending="Testing connection…" {% if connection.url.is_empty() %}disabled{% endif %}>Test connection</button>
+        {% endif %}
+        <span class="sr-only" role="status"></span>
+      </form>
+    </div>
+    <dl class="inline-meta">
+      <div><dt>Access</dt><dd>{{ connection.access }}</dd></div>
+      <div><dt>Tools with grants</dt><dd>{{ connection.enabled }}</dd></div>
+    </dl>
+    {% if let Some(reason) = connection.check_error %}
+      <p class="warn-text" role="alert">{{ reason }}</p>
+    {% else if connection.checked %}
+      <p role="status" class="done-text">Connection successful.</p>
+      {% if connection.tools.is_empty() %}<p>No tools matched the connection policy.</p>{% endif %}
+    {% endif %}
+    <div class="policy-controls">
+      <a href="/mcp/policy.json?connection={{ connection.id }}">Export access JSON</a>
+      <details {% if connection.policy_draft.is_some() %}open{% endif %}>
+        <summary>Import access JSON</summary>
+        <form class="policy-import" method="post" action="/mcp/policy" data-policy-import>
+          <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+          <input type="hidden" name="connection" value="{{ connection.id }}">
+          <label for="policy-file-{{ connection.id }}" data-policy-file-label hidden>Choose a JSON file</label>
+          <input id="policy-file-{{ connection.id }}" type="file" accept=".json,application/json" data-policy-file hidden>
+          <label for="policy-json-{{ connection.id }}">Policy JSON</label>
+          <textarea id="policy-json-{{ connection.id }}" name="policy" rows="6" required spellcheck="false" aria-describedby="policy-help-{{ connection.id }}">{% if let Some(text) = connection.policy_draft %}{{ text }}{% endif %}</textarea>
+          <small id="policy-help-{{ connection.id }}">Import replaces this connection’s saved tool grants. Channels and groups must already exist.</small>
+          <p class="picker-status" role="status" data-policy-status></p>
+          <button data-pending="Validating policy…">Replace tool access</button>
+        </form>
+      </details>
+    </div>
+    {% if !connection.tools.is_empty() %}
+    <div class="tool-catalog" data-tool-catalog>
+      <div class="tool-search" data-tool-search hidden>
+        <label for="find-tool-{{ connection.id }}">Find a tool</label>
+        <input id="find-tool-{{ connection.id }}" type="search" placeholder="Search by tool name" data-tool-query autocomplete="off">
+        <small role="status" data-tool-count></small>
+      </div>
+      <div class="table-wrap">
+      <table class="tool-table">
+        <thead><tr><th scope="col">Tool</th><th scope="col">Access</th></tr></thead>
+        <tbody>
+          {% for tool in connection.tools %}
+          <tr data-tool-name="{{ tool.name }}">
+            <th scope="row"><code>{{ tool.name }}</code>
+              {% if tool.available %}<small class="tool-type {% if !tool.read_only %}warning{% endif %}">{% if tool.read_only %}Read-only{% else %}May change data{% endif %}</small>{% endif %}
+              {% if connection.checked && !tool.available %}<small class="failure">Unavailable in catalog</small>{% endif %}
+            </th>
+            <td class="tool-access">
+              {% for grant in tool.grants %}
+              <form class="general-access" method="post" action="/mcp">
+                <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+                <input type="hidden" name="connection" value="{{ connection.id }}">
+                <input type="hidden" name="tool" value="{{ tool.name }}">
+                <input type="hidden" name="scope" value="{{ grant.value }}">
+                <span>{{ grant.label }}{% if tool.blocked(grant.scope) %} <small class="warning">Blocked</small>{% endif %}</span>
+                <button name="action" value="revoke" aria-label="Revoke {{ tool.name }} from {{ grant.label }}" data-pending="Removing access…">Revoke</button>
+                <span class="sr-only" role="status"></span>
+              </form>
+              {% endfor %}
+              {% if tool.can_grant(groups, channels) %}
+              <details>
+                <summary>Add access</summary>
+                <form class="tool-grant" method="post" action="/mcp">
+                  <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+                  <input type="hidden" name="connection" value="{{ connection.id }}">
+                  <input type="hidden" name="tool" value="{{ tool.name }}">
+                  <div class="discord-select">
+                    <select name="scope" aria-label="Access target for {{ tool.name }}" required>
+                      <option value="">Choose an access target</option>
+                      {% if tool.read_only %}
+                      {% if !tool.everyone() %}<option value="everyone">Everyone</option>{% endif %}
+                      {% if !tool.direct() %}<option value="dm">Direct messages</option>{% endif %}
+                      {% if !channels.is_empty() %}<optgroup label="Channels">
+                        {% for channel in channels %}{% if !tool.granted(channel.scope) %}<option value="{{ channel.value }}">{{ channel.label }}</option>{% endif %}{% endfor %}
+                      </optgroup>{% endif %}
+                      {% endif %}
+                      {% if !groups.is_empty() %}<optgroup label="Discord groups">
+                        {% for group in groups %}{% if !tool.granted(group.scope) %}<option value="{{ group.value }}">{{ group.label }}</option>{% endif %}{% endfor %}
+                      </optgroup>{% endif %}
+                    </select>
+                  </div>
+                  <button name="action" value="grant" aria-label="Grant {{ tool.name }}" data-pending="Granting access…">Grant</button>
+                  <span class="sr-only" role="status"></span>
+                </form>
+              </details>
+              {% else if tool.available && !tool.read_only && groups.is_empty() %}
+              <a href="/groups">Create a group to grant access</a>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+    <details class="remove">
+      <summary>Manage connection</summary>
+      <form method="post" action="/mcp">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="connection" value="{{ connection.id }}">
+        <p>Removing this connection also clears its tool grants.</p>
+        <button class="danger" name="action" value="remove">Remove connection</button>
+      </form>
+    </details>
+  </article>
+  {% endfor %}
+</section>
 <section class="panel" aria-labelledby="add-heading">
   <header class="panel-head"><h2 id="add-heading">Add connection</h2></header>
   <form class="form-section" method="post" action="/mcp">
@@ -44,107 +173,5 @@
     </form>
   </details>
   {% endif %}
-</section>
-<section class="panel" aria-labelledby="connections-heading">
-  <header class="panel-head"><h2 id="connections-heading">Connections</h2></header>
-  {% if connections.is_empty() %}<p class="empty">Saved servers will appear here.</p>{% endif %}
-  {% for connection in connections %}
-  <article class="connection">
-    <div class="connection-head">
-      <div>
-        <h3>{{ connection.name }}</h3>
-        {% if connection.url.is_empty() %}<p class="warn-text">The saved endpoint is unavailable in this deployment.</p>
-        {% else %}<p class="endpoint"><code>{{ connection.url }}</code></p>{% endif %}
-      </div>
-      <form class="connection-actions" method="post" action="/mcp">
-        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
-        <input type="hidden" name="connection" value="{{ connection.id }}">
-        {% if connection.oauth %}
-        <button {% if !connection.authorized %}class="primary"{% endif %} name="action" value="authorize" data-pending="Opening sign-in…" {% if connection.url.is_empty() %}disabled{% endif %}>{% if connection.authorized %}Authorize again{% else %}Authorize in browser{% endif %}</button>
-        {% endif %}
-        {% if connection.authorized %}
-        <button name="action" value="test" data-pending="Testing connection…" {% if connection.url.is_empty() %}disabled{% endif %}>Test connection</button>
-        {% endif %}
-        <span class="sr-only" role="status"></span>
-      </form>
-    </div>
-    <dl class="inline-meta">
-      <div><dt>Access</dt><dd>{{ connection.access }}</dd></div>
-      <div><dt>Enabled for everyone</dt><dd>{{ connection.enabled }}</dd></div>
-    </dl>
-    {% if let Some(reason) = connection.check_error %}
-      <p class="warn-text" role="alert">{{ reason }}</p>
-    {% else if connection.checked %}
-      <p role="status" class="done-text">Connection successful.</p>
-      {% if connection.tools.is_empty() %}<p>No tools matched the connection policy.</p>{% endif %}
-    {% endif %}
-    {% if !connection.tools.is_empty() %}
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th scope="col">Tool</th><th scope="col">Access</th></tr></thead>
-        <tbody>
-          {% for tool in connection.tools %}
-          <tr>
-            <th scope="row"><code>{{ tool.name }}</code>
-              {% if tool.available %}<small class="tool-type {% if !tool.read_only %}warning{% endif %}">{% if tool.read_only %}Read-only{% else %}May change data{% endif %}</small>{% endif %}
-              {% if connection.checked && !tool.available %}<small class="failure">Unavailable in catalog</small>{% endif %}
-            </th>
-            <td class="tool-access">
-              {% if tool.enabled || (tool.available && tool.read_only) %}
-              <form class="general-access" method="post" action="/mcp">
-                <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
-                <input type="hidden" name="connection" value="{{ connection.id }}">
-                <input type="hidden" name="tool" value="{{ tool.name }}">
-                {% if tool.enabled %}<small>{% if tool.available && !tool.read_only %}Global access blocked{% else %}Enabled for everyone{% endif %}</small><button name="action" value="disable" aria-label="Disable {{ tool.name }}">Disable</button>
-                {% else %}<button name="action" value="enable" aria-label="Enable {{ tool.name }}">Enable for everyone</button>{% endif %}
-              </form>
-              {% endif %}
-              {% for group in groups %}
-              {% if tool.granted(group.id) %}
-              <form class="general-access" method="post" action="/mcp">
-                <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
-                <input type="hidden" name="connection" value="{{ connection.id }}">
-                <input type="hidden" name="tool" value="{{ tool.name }}">
-                <input type="hidden" name="group" value="{{ group.id }}">
-                <span>{{ group.name }}</span>
-                <button name="action" value="revoke" aria-label="Revoke {{ tool.name }} from {{ group.name }}">Revoke</button>
-              </form>
-              {% endif %}
-              {% endfor %}
-              {% if tool.can_grant(groups) %}
-              <details>
-                <summary>Grant to group</summary>
-                <form class="tool-grant" method="post" action="/mcp">
-                  <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
-                  <input type="hidden" name="connection" value="{{ connection.id }}">
-                  <input type="hidden" name="tool" value="{{ tool.name }}">
-                  <select name="group" aria-label="Discord group for {{ tool.name }}" required>
-                    <option value="">Select a group</option>
-                    {% for group in groups %}{% if !tool.granted(group.id) %}<option value="{{ group.id }}">{{ group.name }}</option>{% endif %}{% endfor %}
-                  </select>
-                  <button name="action" value="grant" aria-label="Grant {{ tool.name }}">Grant</button>
-                </form>
-              </details>
-              {% else if tool.available && !tool.read_only && groups.is_empty() %}
-              <a href="/groups">Create a group to grant access</a>
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    {% endif %}
-    <details class="remove">
-      <summary>Manage connection</summary>
-      <form method="post" action="/mcp">
-        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
-        <input type="hidden" name="connection" value="{{ connection.id }}">
-        <p>Removing this connection also clears its tool access and group grants.</p>
-        <button class="danger" name="action" value="remove">Remove connection</button>
-      </form>
-    </details>
-  </article>
-  {% endfor %}
 </section>
 {% endblock %}

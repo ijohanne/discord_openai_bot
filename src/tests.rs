@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::{
-    access::Requester,
+    access::{Requester, ToolScope},
     admin,
     channels::ChannelKey,
     config::{Config, Secrets},
@@ -210,6 +210,280 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
 }
 
 #[tokio::test]
+async fn scoped_tool_policies_round_trip_and_limit_each_request_context() {
+    let mcp_url = serve(Router::new().route(
+        "/mcp",
+        post(|Json(body): Json<Value>| async move {
+            let result =
+                match body["method"].as_str().unwrap() {
+                    "initialize" => {
+                        json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
+                    }
+                    "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => {
+                        let mut tools: Vec<_> = (0..20).map(|id| json!({
+                    "name": format!("lookup_{id:02}"), "inputSchema":{"type":"object"},
+                    "annotations":{"readOnlyHint":true}
+                })).collect();
+                        tools.push(json!({"name":"edit","inputSchema":{"type":"object"}}));
+                        json!({"tools": tools})
+                    }
+                    _ => panic!("No tools should execute in the policy test"),
+                };
+            Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+        }),
+    ))
+    .await;
+    let model_url = serve(Router::new().route(
+        "/responses",
+        post(|Json(body): Json<Value>| async move {
+            let expected = match body["input"][0]["content"].as_str().unwrap() {
+                "channel" | "schedule" => vec!["lookup_00"],
+                "dm" => vec!["edit", "lookup_01"],
+                "group" => vec!["edit"],
+                "other channel" | "preview" => vec![],
+                input => panic!("Unexpected input {input}"),
+            };
+            let specs = body["tools"].as_array().unwrap();
+            assert_eq!(specs.len(), expected.len());
+            for tool in expected {
+                assert!(specs.iter().any(|spec| {
+                    spec["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("`{tool}`"))
+                }));
+            }
+            Json(json!({"status":"completed","model":"gpt-6-luna","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}
+            ],"usage":{"input_tokens":20,"output_tokens":2}}))
+        }),
+    ))
+    .await;
+    let config = toml::from_str::<Config>(
+        r#"[[channels]]
+guild_id="1"
+channel_id="2"
+label="member-list"
+"#,
+    )
+    .unwrap();
+    let secrets = Secrets::fixture(&[
+        ("ADMIN_PASSWORD", "synthetic-admin-credential"),
+        ("OPENAI_API_KEY", "synthetic-openai-credential"),
+    ]);
+    let app = App::with_test_responses(
+        App::new(config, secrets, Db::fixture().await, "form-token".into()).unwrap(),
+        format!("{model_url}/responses"),
+    );
+    let first = ChannelKey {
+        guild: 1,
+        channel: 2,
+    };
+    let second = ChannelKey {
+        guild: 1,
+        channel: 3,
+    };
+    app.db
+        .add_channel(&app.config, second, "updates", true)
+        .await
+        .unwrap();
+    app.db
+        .save_group(None, "point-editors", true, &["101".into()])
+        .await
+        .unwrap();
+    app.db
+        .add_connection(
+            "test",
+            &format!("{mcp_url}/mcp"),
+            Some(&crate::db::DashboardConnection {
+                id: "fixture-public-connection".into(),
+                oauth: false,
+                client_id: None,
+                scopes: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let admin_url = serve(admin::router(Arc::clone(&app))).await;
+    let client = reqwest::Client::new();
+    let signed = |method, path| {
+        client
+            .request(method, format!("{admin_url}{path}"))
+            .basic_auth("admin", Some("synthetic-admin-credential"))
+    };
+    let import = |policy: &Value| {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("csrf", "form-token")
+            .append_pair("connection", "test")
+            .append_pair("policy", &policy.to_string())
+            .finish();
+        signed(reqwest::Method::POST, "/mcp/policy")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+    };
+    let export = || signed(reqwest::Method::GET, "/mcp/policy.json?connection=test").send();
+    assert_eq!(
+        client
+            .get(format!("{admin_url}/mcp/policy.json?connection=test"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut policy = json!({"version":1,"connection":"test","grants":[
+        {"tool":"lookup_01","scope":{"type":"direct_messages"}},
+        {"tool":"edit","scope":{"type":"group","name":"point-editors"}}
+    ]});
+    assert!(
+        import(&policy)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Tool access policy replaced.")
+    );
+    let granted = signed(reqwest::Method::POST, "/mcp")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=form-token&action=grant&connection=test&tool=lookup_00&scope=channel%3A1%3A2")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(granted.contains("Tool access granted."));
+    let exported_response = export().await.unwrap();
+    assert!(
+        exported_response.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    let exported: Value = exported_response.json().await.unwrap();
+    assert_eq!(exported["groups"], json!(["point-editors"]));
+    assert_eq!(exported["tools"].as_array().unwrap().len(), 21);
+    assert!(!exported.to_string().contains("synthetic-admin-credential"));
+    assert!(!exported.to_string().contains("fixture-public-connection"));
+    assert_eq!(exported["grants"].as_array().unwrap().len(), 3);
+    assert!(
+        import(&exported)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Tool access policy replaced.")
+    );
+
+    let attempt = app.db.begin_reply(400).await.unwrap().unwrap();
+    for (input, requester) in [
+        (
+            "channel",
+            Requester::Discord {
+                user_id: 102,
+                channel: Some(first),
+            },
+        ),
+        (
+            "other channel",
+            Requester::Discord {
+                user_id: 102,
+                channel: Some(second),
+            },
+        ),
+        (
+            "group",
+            Requester::Discord {
+                user_id: 101,
+                channel: Some(second),
+            },
+        ),
+        (
+            "dm",
+            Requester::Discord {
+                user_id: 101,
+                channel: None,
+            },
+        ),
+        ("preview", Requester::Preview),
+        ("schedule", Requester::Scheduled(first)),
+    ] {
+        assert_eq!(app.answer(&attempt, input, requester).await.unwrap(), "OK");
+    }
+    assert_eq!(
+        app.answer(
+            &attempt,
+            "blocked",
+            Requester::Discord {
+                user_id: 102,
+                channel: None
+            }
+        )
+        .await
+        .unwrap_err(),
+        "Direct message access was revoked"
+    );
+
+    policy["grants"] = json!([{"tool":"edit","scope":{"type":"direct_messages"}}]);
+    assert!(
+        import(&policy)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("require a Discord group grant")
+    );
+    policy["grants"] = json!([
+        {"tool":"lookup_00","scope":{"type":"everyone"}},
+        {"tool":"lookup_19","scope":{"type":"channel","guild_id":"1","channel_id":"999"}}
+    ]);
+    assert!(
+        import(&policy)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Discord channel is no longer saved")
+    );
+    assert_eq!(
+        export().await.unwrap().json::<Value>().await.unwrap()["grants"],
+        exported["grants"]
+    );
+
+    policy["grants"] = Value::Array(
+        (0..17)
+            .map(|id| json!({"tool":format!("lookup_{id:02}"),"scope":{"type":"everyone"}}))
+            .collect(),
+    );
+    policy["tools"] = Value::Array(
+        (0..500)
+            .map(|id| json!({"name":format!("tool_{id:03}_{}", "x".repeat(86)), "read_only":true}))
+            .collect(),
+    );
+    assert!(
+        import(&policy)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Tool access policy replaced.")
+    );
+    assert_eq!(
+        app.db.selection("test").await.unwrap().unwrap().tools.len(),
+        17
+    );
+    assert!(app.db.scoped_grants("test").await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn dashboard_discovers_discord_choices_and_saves_the_verified_channel() {
     let discord_api = serve(
         Router::new()
@@ -366,7 +640,13 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
     assert!(app.db.add_connection("test", "test", None).await.unwrap());
     let selection = app.db.selection("test").await.unwrap().unwrap();
     app.db
-        .enable_tool("test", "lookup", &selection)
+        .grant_tool_scope(
+            &app.config,
+            "test",
+            "lookup",
+            ToolScope::Channel(target),
+            &selection,
+        )
         .await
         .unwrap();
     assert!(
@@ -375,17 +655,16 @@ async fn scheduled_update_posts_once_with_read_access_and_records_usage() {
             .await
             .unwrap()
     );
-    assert!(
-        app.db
-            .grant_tool(
-                "test",
-                "edit",
-                app.db.discord_groups().await.unwrap()[0].id,
-                &selection
-            )
-            .await
-            .unwrap()
-    );
+    app.db
+        .grant_tool_scope(
+            &app.config,
+            "test",
+            "edit",
+            ToolScope::Group(app.db.discord_groups().await.unwrap()[0].id),
+            &selection,
+        )
+        .await
+        .unwrap();
     let now = DateTime::parse_from_rfc3339("2026-12-07T09:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -587,9 +866,11 @@ async fn read_only_lookup_counts_both_api_calls_and_prompt_rollback() {
         ["lookup"]
     );
     app.db
-        .enable_tool(
+        .grant_tool_scope(
+            &app.config,
             "test",
             "lookup",
+            ToolScope::Everyone,
             &app.db.selection("test").await.unwrap().unwrap(),
         )
         .await
@@ -716,7 +997,8 @@ async fn group_grants_gate_write_calls_and_are_rechecked_before_dispatch() {
                     if input == "revoked" {
                         let app = model_app.get().unwrap();
                         let group = app.db.discord_groups().await.unwrap().remove(0);
-                        app.db.revoke_tool("test", "edit", group.id).await.unwrap();
+                        let selection = app.db.selection("test").await.unwrap().unwrap();
+                        app.db.revoke_tool_scope("test", "edit", ToolScope::Group(group.id), &selection).await.unwrap();
                     }
                     let output = if first {
                         json!({"type":"function_call","name":"change_1","call_id":"call_1",
@@ -732,7 +1014,7 @@ async fn group_grants_gate_write_calls_and_are_rechecked_before_dispatch() {
             .route("/mcp", post(mcp).with_state(Arc::clone(&fixture))),
     )
     .await;
-    let config = toml::from_str(&format!(
+    let config: Config = toml::from_str(&format!(
         r#"
         [mcp.test]
         url = "{fixtures_url}/mcp"
@@ -754,6 +1036,16 @@ async fn group_grants_gate_write_calls_and_are_rechecked_before_dispatch() {
         format!("{fixtures_url}/responses"),
     );
     assert!(live_app.set(Arc::clone(&app)).is_ok());
+    let channel = ChannelKey {
+        guild: 1,
+        channel: 2,
+    };
+    assert!(
+        app.db
+            .add_channel(&app.config, channel, "test", true)
+            .await
+            .unwrap()
+    );
     assert!(app.db.add_connection("test", "test", None).await.unwrap());
     assert!(
         app.db
@@ -793,7 +1085,7 @@ async fn group_grants_gate_write_calls_and_are_rechecked_before_dispatch() {
         .text()
         .await
         .unwrap();
-    assert!(response.contains("Only read-only tools can be enabled for everyone."));
+    assert!(response.contains("Tools that may change data require a Discord group grant."));
     assert!(!response.contains("Enable edit"));
     let response = post("/mcp")
         .body(format!(
@@ -806,15 +1098,15 @@ async fn group_grants_gate_write_calls_and_are_rechecked_before_dispatch() {
         .text()
         .await
         .unwrap();
-    assert!(response.contains("Tool access granted to group."));
+    assert!(response.contains("Tool access granted."));
     assert!(response.contains("Revoke edit from point-editors"));
     let editor = Requester::Discord {
         user_id: 101,
-        direct: false,
+        channel: Some(channel),
     };
     let outsider = Requester::Discord {
         user_id: 102,
-        direct: false,
+        channel: Some(channel),
     };
     let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
     for (attempt, input, requester) in [
@@ -1139,7 +1431,7 @@ async fn dashboard_oauth_registers_refreshes_and_preserves_read_only_selection()
     .await
     .unwrap();
     assert!(tested.contains("Connection successful."), "{tested}");
-    assert!(tested.contains("Enable lookup"));
+    assert!(tested.contains("Access target for lookup"));
     assert!(
         !tested.contains("Enable edit")
             && !tested.contains("Enable unclassified")
@@ -1161,7 +1453,7 @@ async fn dashboard_oauth_registers_refreshes_and_preserves_read_only_selection()
     .text()
     .await
     .unwrap();
-    assert!(enabled.contains("Tool enabled for everyone."));
+    assert!(enabled.contains("Tool access granted."));
     assert!(!legacy_file.exists());
     let refreshed = app.db.oauth_payload(id).await.unwrap().unwrap();
     assert_ne!(refreshed, encrypted);

@@ -141,6 +141,58 @@ function memberRow(name, action, handleClick) {
   return row;
 }
 
+for (const catalog of document.querySelectorAll("[data-tool-catalog]")) {
+  const search = catalog.querySelector("[data-tool-search]");
+  const input = catalog.querySelector("[data-tool-query]");
+  const status = catalog.querySelector("[data-tool-count]");
+  const rows = [...catalog.querySelectorAll("[data-tool-name]")];
+  search.hidden = false;
+  input.addEventListener("input", () => {
+    const term = input.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of rows) {
+      row.hidden = !row.dataset.toolName.toLowerCase().includes(term);
+      if (!row.hidden) visible += 1;
+    }
+    status.textContent = !term ? "" : visible ? `${visible} of ${rows.length} tools` : "No matching tools";
+  });
+}
+
+for (const form of document.querySelectorAll("[data-policy-import]")) {
+  const input = form.querySelector("[data-policy-file]");
+  const status = form.querySelector("[data-policy-status]");
+  const button = form.querySelector("button");
+  input.hidden = false;
+  form.querySelector("[data-policy-file-label]").hidden = false;
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (!file) {
+      button.disabled = false;
+      status.textContent = "";
+      return;
+    }
+    if (file.size > 1024 * 1024) {
+      status.textContent = "Choose a JSON file of up to 1 MiB.";
+      button.disabled = false;
+      return;
+    }
+    button.disabled = true;
+    status.textContent = "Reading file…";
+    try {
+      const contents = await file.text();
+      if (input.files[0] !== file) return;
+      form.elements.policy.value = contents;
+      status.textContent = "File loaded. Review the policy before replacing saved tool access.";
+    } catch {
+      if (input.files[0] === file) {
+        status.textContent = "Could not read the file. Paste the JSON or choose it again.";
+      }
+    } finally {
+      if (input.files[0] === file) button.disabled = false;
+    }
+  });
+}
+
 for (const picker of document.querySelectorAll("[data-member-picker]")) {
   const input = picker.querySelector("[data-member-search]");
   const results = picker.querySelector("[data-member-results]");

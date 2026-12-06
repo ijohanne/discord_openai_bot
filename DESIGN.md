@@ -245,6 +245,8 @@ Text inputs, native selects, and vertically resizable textareas use the workspac
 
 Panel headings use the shared headline style with optional muted supporting copy. Tables use a raised header, seams between rows, and right-aligned tabular numbers for quantities. Inline status words and supporting detail sit directly in their rows. Native disclosures reveal optional data and controls within the relevant panel.
 
+The MCP tool list shows the tool name, write classification, and current access targets together. A disclosure opens the grant selector for that tool. The scope selector groups channels and Discord groups in the native chooser. On mobile each tool's name and grants stack in the same row. The connection's policy import and export sit above the tool list.
+
 ### Navigation and range selection
 
 Inactive links use muted slate. Main navigation hover and current-route states fill with raised slate and use pale text. The current route adds an inset mint indicator. Time-range links sit inside a single outlined control. The selected range uses raised slate and pale text, and hovering another range adds the panel tone. Both controls mark the current option with `aria-current`.

@@ -16,7 +16,7 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::{
-    access::{Group, Requester, parse_group},
+    access::{Group, Requester, ToolScope, parse_group},
     config::{Result, endpoint_url_allowed, identifier, production},
     db::{DashboardConnection, Overview, Prompts},
     discord::finish,
@@ -27,6 +27,7 @@ use crate::{
 
 mod delivery;
 mod directory;
+mod mcp_policy;
 
 const STYLESHEET: &str = include_str!("../templates/admin.css");
 
@@ -34,6 +35,12 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(usage))
         .route("/mcp", get(mcp_page).post(mcp_action))
+        .route("/mcp/policy.json", get(mcp_policy::export))
+        .route(
+            "/mcp/policy",
+            axum::routing::post(mcp_policy::import)
+                .layer(DefaultBodyLimit::max(mcp_policy::FORM_BYTES)),
+        )
         .route("/mcp/oauth/callback", get(oauth_callback))
         .route("/groups", get(groups_page).post(group_action))
         .route("/discord/servers", get(directory::servers))
@@ -307,7 +314,8 @@ struct McpPage<'a> {
     available: Vec<EndpointView>,
     connections: Vec<ConnectionView>,
     draft: AddDraft,
-    groups: Vec<Group>,
+    groups: Vec<ScopeView>,
+    channels: Vec<ScopeView>,
 }
 
 struct EndpointView {
@@ -327,14 +335,31 @@ struct ConnectionView {
     check_error: Option<&'static str>,
     tools: Vec<ToolView>,
     enabled: usize,
+    policy_draft: Option<String>,
 }
 
 struct ToolView {
     name: String,
-    enabled: bool,
     available: bool,
     read_only: bool,
-    grants: Vec<i64>,
+    grants: Vec<ScopeView>,
+}
+
+#[derive(Clone)]
+struct ScopeView {
+    scope: ToolScope,
+    value: String,
+    label: String,
+}
+
+impl ScopeView {
+    fn new(scope: ToolScope, label: impl Into<String>) -> Self {
+        Self {
+            scope,
+            value: scope.key(),
+            label: label.into(),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -360,6 +385,7 @@ struct McpForm {
     endpoint: Option<String>,
     tool: Option<String>,
     group: Option<i64>,
+    scope: Option<String>,
     #[serde(flatten)]
     draft: AddDraft,
 }
@@ -445,28 +471,29 @@ async fn mcp_action(State(app): State<Arc<App>>, Form(form): Form<McpForm>) -> R
                     Err(reason) => show_mcp(&app, None, None, Some(reason), empty).await,
                 };
             }
+            let scope = match form.action.as_str() {
+                "enable" | "disable" => Some(ToolScope::Everyone),
+                _ => match form.scope.as_deref() {
+                    Some(scope) => ToolScope::parse(scope),
+                    None => form.group.filter(|id| *id > 0).map(ToolScope::Group),
+                },
+            };
             if matches!(form.action.as_str(), "disable" | "revoke") {
-                let Some(tool) = form.tool.as_deref() else {
-                    return error(StatusCode::BAD_REQUEST, "Select a tool.");
+                let (Some(tool), Some(scope)) = (form.tool.as_deref(), scope) else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Select a tool and an access target.",
+                    );
                 };
-                let (result, message) = if form.action == "revoke" {
-                    let Some(group) = form.group else {
-                        return error(StatusCode::BAD_REQUEST, "Select a Discord group.");
-                    };
-                    (
-                        app.db.revoke_tool(&form.connection, tool, group).await,
-                        "Group access revoked.",
-                    )
-                } else {
-                    (
-                        app.db.disable_tool(&form.connection, tool).await,
-                        "Tool disabled.",
-                    )
-                };
+                let result = app
+                    .db
+                    .revoke_tool_scope(&form.connection, tool, scope, &selection)
+                    .await;
+                let catalog = app.test_catalog(&selection).await;
                 return show_mcp(
                     &app,
-                    None,
-                    result.is_ok().then_some(message),
+                    Some((&form.connection, catalog)),
+                    result.is_ok().then_some("Tool access removed."),
                     result.err(),
                     empty,
                 )
@@ -482,32 +509,24 @@ async fn mcp_action(State(app): State<Arc<App>>, Form(form): Form<McpForm>) -> R
                     Some(entry.name.as_str()) == form.tool.as_deref()
                         && app.secrets.redact(&entry.name) == entry.name
                 });
-                let (result, message) = if form.action == "grant" {
-                    let result = match (tool, form.group) {
-                        (Some(tool), Some(group)) => app
-                            .db
-                            .grant_tool(&form.connection, &tool.name, group, &selection)
+                let result = match (tool, scope) {
+                    (Some(tool), Some(scope)) if tool.read_only || scope.permits_writes() => {
+                        app.db
+                            .grant_tool_scope(
+                                &app.config,
+                                &form.connection,
+                                &tool.name,
+                                scope,
+                                &selection,
+                            )
                             .await
-                            .and_then(|saved| {
-                                saved
-                                    .then_some(())
-                                    .ok_or("The group or connection has changed.")
-                            }),
-                        _ => Err("Select an available tool and a Discord group."),
-                    };
-                    (result, "Tool access granted to group.")
-                } else {
-                    let result = match tool.filter(|entry| entry.read_only) {
-                        Some(tool) => {
-                            app.db
-                                .enable_tool(&form.connection, &tool.name, &selection)
-                                .await
-                        }
-                        None => Err("Only read-only tools can be enabled for everyone."),
-                    };
-                    (result, "Tool enabled for everyone.")
+                    }
+                    (Some(_), Some(_)) => {
+                        Err("Tools that may change data require a Discord group grant.")
+                    }
+                    _ => Err("Select an available tool and an access target."),
                 };
-                notice = result.is_ok().then_some(message);
+                notice = result.is_ok().then_some("Tool access granted.");
                 problem = result.err();
             }
             show_mcp(
@@ -626,8 +645,38 @@ async fn show_mcp(
     problem: Option<&'static str>,
     draft: AddDraft,
 ) -> Response {
+    show_mcp_with_policy(app, checked, notice, problem, draft, None).await
+}
+
+async fn show_mcp_with_policy(
+    app: &App,
+    checked: Option<(&str, Result<Catalog>)>,
+    notice: Option<&'static str>,
+    problem: Option<&'static str>,
+    draft: AddDraft,
+    policy_draft: Option<(&str, &str)>,
+) -> Response {
     let groups = match app.db.discord_groups().await {
-        Ok(groups) => groups,
+        Ok(groups) => groups
+            .into_iter()
+            .map(|group| {
+                ScopeView::new(ToolScope::Group(group.id), app.secrets.redact(&group.name))
+            })
+            .collect::<Vec<_>>(),
+        Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    };
+    let channels = match app.db.managed_channels(&app.config).await {
+        Ok(channels) => channels
+            .into_iter()
+            .map(|channel| {
+                let label = if channel.label.is_empty() {
+                    format!("Channel {}", channel.key.channel)
+                } else {
+                    app.secrets.redact(&channel.label)
+                };
+                ScopeView::new(ToolScope::Channel(channel.key), label)
+            })
+            .collect::<Vec<_>>(),
         Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     };
     let rows = match app.db.connections().await {
@@ -685,20 +734,40 @@ async fn show_mcp(
         let mut tools = BTreeMap::<String, ToolView>::new();
         for tool in &selection.tools {
             let name = app.secrets.redact(tool);
-            tools.insert(name.clone(), ToolView::new(name, true));
+            tools
+                .entry(name.clone())
+                .or_insert_with(|| ToolView::new(name))
+                .grants
+                .push(ScopeView::new(ToolScope::Everyone, "Everyone"));
         }
-        let grants = match app.db.group_grants(&name).await {
+        let grants = match app.db.scoped_grants(&name).await {
             Ok(grants) => grants,
             Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
         };
         for grant in grants {
             let name = app.secrets.redact(&grant.tool);
+            let scope = grant.scope;
+            let view = groups
+                .iter()
+                .chain(&channels)
+                .find(|option| option.scope == scope)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let label = match scope {
+                        ToolScope::DirectMessages => "Direct messages".into(),
+                        ToolScope::Channel(key) => format!("Channel {}", key.channel),
+                        ToolScope::Group(id) => format!("Group {id}"),
+                        ToolScope::Everyone => "Everyone".into(),
+                    };
+                    ScopeView::new(scope, label)
+                });
             tools
                 .entry(name.clone())
-                .or_insert_with(|| ToolView::new(name, false))
+                .or_insert_with(|| ToolView::new(name))
                 .grants
-                .push(grant.group_id);
+                .push(view);
         }
+        let enabled = tools.len();
         let mut check_error = None;
         let mut tested = false;
         if let Some((_, catalog)) = checked.as_ref().filter(|(checked, _)| *checked == name) {
@@ -711,7 +780,7 @@ async fn show_mcp(
                         }
                         let view = tools
                             .entry(tool.name.clone())
-                            .or_insert_with(|| ToolView::new(tool.name.clone(), false));
+                            .or_insert_with(|| ToolView::new(tool.name.clone()));
                         view.available = true;
                         view.read_only = tool.read_only;
                     }
@@ -729,7 +798,10 @@ async fn show_mcp(
             checked: tested,
             check_error,
             tools: tools.into_values().collect(),
-            enabled: selection.tools.len(),
+            enabled,
+            policy_draft: policy_draft
+                .filter(|(connection, _)| *connection == name)
+                .map(|(_, text)| app.secrets.redact(text)),
         });
     }
     let mut chrome = Chrome::new(app, "MCP connections");
@@ -741,26 +813,43 @@ async fn show_mcp(
         connections,
         draft,
         groups,
+        channels,
     })
 }
 
 impl ToolView {
-    fn new(name: String, enabled: bool) -> Self {
+    fn new(name: String) -> Self {
         Self {
             name,
-            enabled,
             available: false,
             read_only: false,
             grants: Vec::new(),
         }
     }
 
-    fn granted(&self, id: &i64) -> bool {
-        self.grants.contains(id)
+    fn granted(&self, scope: &ToolScope) -> bool {
+        self.grants.iter().any(|grant| grant.scope == *scope)
     }
 
-    fn can_grant(&self, groups: &[Group]) -> bool {
-        self.available && groups.iter().any(|group| !self.granted(&group.id))
+    fn can_grant(&self, groups: &[ScopeView], channels: &[ScopeView]) -> bool {
+        self.available
+            && (groups.iter().any(|group| !self.granted(&group.scope))
+                || self.read_only
+                    && (!self.granted(&ToolScope::Everyone)
+                        || !self.granted(&ToolScope::DirectMessages)
+                        || channels.iter().any(|channel| !self.granted(&channel.scope))))
+    }
+
+    fn everyone(&self) -> bool {
+        self.granted(&ToolScope::Everyone)
+    }
+
+    fn direct(&self) -> bool {
+        self.granted(&ToolScope::DirectMessages)
+    }
+
+    fn blocked(&self, scope: &ToolScope) -> bool {
+        self.available && !self.read_only && !scope.permits_writes()
     }
 }
 

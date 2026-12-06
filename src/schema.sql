@@ -90,6 +90,21 @@ CREATE TABLE IF NOT EXISTS discord_channels (
     PRIMARY KEY (guild_id, channel_id)
 );
 
+CREATE TABLE IF NOT EXISTS channel_tool_grants (
+    connection TEXT NOT NULL REFERENCES connections(name) ON DELETE CASCADE,
+    tool TEXT NOT NULL,
+    guild_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    PRIMARY KEY (connection, tool, guild_id, channel_id),
+    FOREIGN KEY (guild_id, channel_id) REFERENCES discord_channels(guild_id, channel_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS dm_tool_grants (
+    connection TEXT NOT NULL REFERENCES connections(name) ON DELETE CASCADE,
+    tool TEXT NOT NULL,
+    PRIMARY KEY (connection, tool)
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

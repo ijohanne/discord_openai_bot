@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
-use sqlx::{query, query_as, query_scalar};
+use sqlx::{Any, Transaction, query, query_as, query_scalar};
 
 use crate::{
-    config::{Result, identifier},
+    channels::ChannelKey,
+    config::{Config, Result, identifier},
     db::{Db, Selection, StorageResult},
 };
 
@@ -11,23 +12,31 @@ use crate::{
 pub enum Requester {
     #[default]
     Preview,
-    Scheduled,
+    Scheduled(ChannelKey),
     Discord {
         user_id: u64,
-        direct: bool,
+        channel: Option<ChannelKey>,
     },
 }
 
 impl Requester {
     pub fn user_id(self) -> Option<String> {
         match self {
-            Self::Preview | Self::Scheduled => None,
+            Self::Preview | Self::Scheduled(_) => None,
             Self::Discord { user_id, .. } => Some(user_id.to_string()),
         }
     }
 
     pub fn direct(self) -> bool {
-        matches!(self, Self::Discord { direct: true, .. })
+        matches!(self, Self::Discord { channel: None, .. })
+    }
+
+    pub fn channel(self) -> Option<ChannelKey> {
+        match self {
+            Self::Scheduled(channel) => Some(channel),
+            Self::Discord { channel, .. } => channel,
+            Self::Preview => None,
+        }
     }
 }
 
@@ -46,7 +55,45 @@ pub struct Membership {
 
 pub struct ToolGrant {
     pub tool: String,
-    pub group_id: i64,
+    pub scope: ToolScope,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolScope {
+    Everyone,
+    DirectMessages,
+    Channel(ChannelKey),
+    Group(i64),
+}
+
+impl ToolScope {
+    pub fn key(self) -> String {
+        match self {
+            Self::Everyone => "everyone".into(),
+            Self::DirectMessages => "dm".into(),
+            Self::Channel(channel) => format!("channel:{}:{}", channel.guild, channel.channel),
+            Self::Group(group) => format!("group:{group}"),
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "everyone" => Some(Self::Everyone),
+            "dm" => Some(Self::DirectMessages),
+            _ => match value.split_once(':')? {
+                ("channel", ids) => {
+                    let (guild, channel) = ids.split_once(':')?;
+                    ChannelKey::from_ids(guild, channel).map(Self::Channel)
+                }
+                ("group", id) => id.parse().ok().filter(|id| *id > 0).map(Self::Group),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn permits_writes(self) -> bool {
+        matches!(self, Self::Group(_))
+    }
 }
 
 pub fn parse_group(name: &str, members: &str) -> Result<(String, Vec<String>)> {
@@ -166,14 +213,55 @@ impl Db {
         Ok(membership)
     }
 
-    pub async fn group_grants(&self, connection: &str) -> Result<Vec<ToolGrant>> {
-        let rows: Vec<(String,i64)> = query_as(
+    pub async fn scoped_grants(&self, connection: &str) -> Result<Vec<ToolGrant>> {
+        let groups: Vec<(String, i64)> = query_as(
             "SELECT tool, group_id FROM group_tool_grants WHERE connection=$1 ORDER BY tool, group_id",
         ).bind(connection).fetch_all(&self.pool).await.db()?;
-        Ok(rows
+        let channels: Vec<(String, String, String)> = query_as(
+            "SELECT tool, guild_id, channel_id FROM channel_tool_grants WHERE connection=$1 ORDER BY tool, guild_id, channel_id",
+        ).bind(connection).fetch_all(&self.pool).await.db()?;
+        let direct: Vec<String> =
+            query_scalar("SELECT tool FROM dm_tool_grants WHERE connection=$1 ORDER BY tool")
+                .bind(connection)
+                .fetch_all(&self.pool)
+                .await
+                .db()?;
+        Ok(groups
             .into_iter()
-            .map(|(tool, group_id)| ToolGrant { tool, group_id })
+            .map(|(tool, group_id)| ToolGrant {
+                tool,
+                scope: ToolScope::Group(group_id),
+            })
+            .chain(channels.into_iter().filter_map(|(tool, guild, channel)| {
+                ChannelKey::from_ids(&guild, &channel).map(|key| ToolGrant {
+                    tool,
+                    scope: ToolScope::Channel(key),
+                })
+            }))
+            .chain(direct.into_iter().map(|tool| ToolGrant {
+                tool,
+                scope: ToolScope::DirectMessages,
+            }))
             .collect())
+    }
+
+    pub async fn context_tools(
+        &self,
+        connection: &str,
+        requester: Requester,
+    ) -> Result<Vec<String>> {
+        if let Some(key) = requester.channel() {
+            return query_scalar("SELECT tool FROM channel_tool_grants WHERE connection=$1 AND guild_id=$2 AND channel_id=$3")
+                .bind(connection).bind(key.guild.to_string()).bind(key.channel.to_string()).fetch_all(&self.pool).await.db();
+        }
+        if requester.direct() {
+            return query_scalar("SELECT tool FROM dm_tool_grants WHERE connection=$1")
+                .bind(connection)
+                .fetch_all(&self.pool)
+                .await
+                .db();
+        }
+        Ok(Vec::new())
     }
 
     pub async fn granted_tools(
@@ -191,42 +279,125 @@ impl Db {
         Ok(rows.into_iter().collect())
     }
 
-    pub async fn grant_tool(
+    pub async fn grant_tool_scope(
+        &self,
+        config: &Config,
+        name: &str,
+        tool: &str,
+        scope: ToolScope,
+        selection: &Selection,
+    ) -> Result<()> {
+        let mut tx = self.transaction().await?;
+        lock_tool_policy(&mut tx, name, selection).await?;
+        insert_scope(&mut tx, config, name, tool, scope).await?;
+        tx.commit().await.db()
+    }
+
+    pub async fn revoke_tool_scope(
         &self,
         name: &str,
         tool: &str,
-        group: i64,
+        scope: ToolScope,
         selection: &Selection,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let mut tx = self.transaction().await?;
-        if !Self::same_connection(&mut tx, name, selection).await? {
-            return Ok(false);
+        lock_tool_policy(&mut tx, name, selection).await?;
+        match scope {
+            ToolScope::Everyone => query("DELETE FROM allowed_tools WHERE connection=$1 AND tool=$2").bind(name).bind(tool),
+            ToolScope::DirectMessages => query("DELETE FROM dm_tool_grants WHERE connection=$1 AND tool=$2").bind(name).bind(tool),
+            ToolScope::Group(id) => query("DELETE FROM group_tool_grants WHERE connection=$1 AND tool=$2 AND group_id=$3").bind(name).bind(tool).bind(id),
+            ToolScope::Channel(key) => query("DELETE FROM channel_tool_grants WHERE connection=$1 AND tool=$2 AND guild_id=$3 AND channel_id=$4").bind(name).bind(tool).bind(key.guild.to_string()).bind(key.channel.to_string()),
+        }.execute(&mut *tx).await.db()?;
+        tx.commit().await.db()
+    }
+
+    pub async fn replace_tool_policy(
+        &self,
+        config: &Config,
+        name: &str,
+        selection: &Selection,
+        grants: &[ToolGrant],
+    ) -> Result<()> {
+        let mut tx = self.transaction().await?;
+        lock_tool_policy(&mut tx, name, selection).await?;
+        for statement in [
+            "DELETE FROM allowed_tools WHERE connection=$1",
+            "DELETE FROM group_tool_grants WHERE connection=$1",
+            "DELETE FROM channel_tool_grants WHERE connection=$1",
+            "DELETE FROM dm_tool_grants WHERE connection=$1",
+        ] {
+            query(statement).bind(name).execute(&mut *tx).await.db()?;
         }
-        query(
-            "INSERT INTO group_tool_grants (connection, tool, group_id)
-               SELECT $1,$2,id FROM discord_groups WHERE id=$3 ON CONFLICT DO NOTHING",
+        for grant in grants {
+            insert_scope(&mut tx, config, name, &grant.tool, grant.scope).await?;
+        }
+        tx.commit().await.db()
+    }
+}
+
+async fn lock_tool_policy(
+    tx: &mut Transaction<'_, Any>,
+    name: &str,
+    selection: &Selection,
+) -> Result<()> {
+    // Take the connection row lock on both backends before checking its identity.
+    let updated = query("UPDATE connections SET endpoint=endpoint WHERE name=$1")
+        .bind(name)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    if updated.rows_affected() != 1 || !Db::same_connection(tx, name, selection).await? {
+        return Err("The connection changed. Test it again before editing tool access.");
+    }
+    Ok(())
+}
+
+async fn insert_scope(
+    tx: &mut Transaction<'_, Any>,
+    config: &Config,
+    name: &str,
+    tool: &str,
+    scope: ToolScope,
+) -> Result<()> {
+    let rows = match scope {
+        ToolScope::Everyone => {
+            query("INSERT INTO allowed_tools(connection,tool) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(name)
+                .bind(tool)
+                .execute(&mut **tx)
+                .await
+                .db()?
+        }
+        ToolScope::DirectMessages => query(
+            "INSERT INTO dm_tool_grants(connection,tool) VALUES($1,$2) ON CONFLICT DO NOTHING",
         )
         .bind(name)
         .bind(tool)
-        .bind(group)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
-        .db()?;
-        let exists: i64 = query_scalar(
-            "SELECT CASE WHEN EXISTS(SELECT 1 FROM group_tool_grants WHERE connection=$1 AND tool=$2 AND group_id=$3) THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END",
-        ).bind(name).bind(tool).bind(group).fetch_one(&mut *tx).await.db()?;
-        tx.commit().await.db()?;
-        Ok(exists != 0)
-    }
-
-    pub async fn revoke_tool(&self, name: &str, tool: &str, group: i64) -> Result<()> {
-        query("DELETE FROM group_tool_grants WHERE connection=$1 AND tool=$2 AND group_id=$3")
-            .bind(name)
-            .bind(tool)
-            .bind(group)
-            .execute(&self.pool)
-            .await
-            .db()?;
-        Ok(())
+        .db()?,
+        ToolScope::Group(id) => {
+            query("INSERT INTO group_tool_grants(connection,tool,group_id)
+                SELECT $1,$2,id FROM discord_groups WHERE id=$3 ON CONFLICT(connection,tool,group_id) DO UPDATE SET tool=excluded.tool")
+                .bind(name).bind(tool).bind(id).execute(&mut **tx).await.db()?
+        }
+        ToolScope::Channel(key) => {
+            let guild = key.guild.to_string();
+            let channel = key.channel.to_string();
+            let configured = config.allows(key.guild, key.channel);
+            if configured {
+                query("INSERT INTO discord_channels(guild_id,channel_id,label,replies,dashboard) VALUES($1,$2,'',1,0) ON CONFLICT DO NOTHING")
+                    .bind(&guild).bind(&channel).execute(&mut **tx).await.db()?;
+            }
+            query("INSERT INTO channel_tool_grants(connection,tool,guild_id,channel_id)
+                SELECT $1,$2,guild_id,channel_id FROM discord_channels WHERE guild_id=$3 AND channel_id=$4 AND (dashboard=1 OR $5=1)
+                ON CONFLICT(connection,tool,guild_id,channel_id) DO UPDATE SET tool=excluded.tool")
+                .bind(name).bind(tool).bind(&guild).bind(&channel).bind(i64::from(configured)).execute(&mut **tx).await.db()?
+        }
+    }.rows_affected();
+    match (rows, scope) {
+        (0, ToolScope::Group(_)) => Err("That Discord group no longer exists."),
+        (0, ToolScope::Channel(_)) => Err("That Discord channel is no longer saved."),
+        _ => Ok(()),
     }
 }
