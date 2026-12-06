@@ -32,6 +32,7 @@ const TABLES: &[(&str, &str, bool)] = &[
     ("discord_groups", "id,name,allow_dm", true),
     ("discord_group_members", "group_id,user_id", false),
     ("group_tool_grants", "connection,tool,group_id", false),
+    ("group_dm_tool_grants", "connection,tool,group_id", false),
     (
         "discord_channels",
         "guild_id,channel_id,label,replies,dashboard",

@@ -58,6 +58,9 @@ enum Scope {
     Group {
         name: String,
     },
+    GroupDirectMessages {
+        name: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,6 +162,12 @@ async fn export_policy(app: &App, name: &str, selection: &Selection) -> Result<S
                     continue;
                 };
                 Scope::Group { name: name.clone() }
+            }
+            ToolScope::GroupDirectMessages(id) => {
+                let Some(name) = groups.get(&id) else {
+                    continue;
+                };
+                Scope::GroupDirectMessages { name: name.clone() }
             }
         };
         grants.push(Grant {
@@ -290,6 +299,11 @@ async fn validate_grants(
                     .ok_or("The policy contains invalid Discord channel IDs.")?,
             ),
             Scope::Group { name } => ToolScope::Group(
+                *groups
+                    .get(&name)
+                    .ok_or("The policy names a Discord group that does not exist.")?,
+            ),
+            Scope::GroupDirectMessages { name } => ToolScope::GroupDirectMessages(
                 *groups
                     .get(&name)
                     .ok_or("The policy names a Discord group that does not exist.")?,

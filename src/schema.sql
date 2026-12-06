@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS group_tool_grants (
     PRIMARY KEY (connection, tool, group_id)
 );
 
+CREATE TABLE IF NOT EXISTS group_dm_tool_grants (
+    connection TEXT NOT NULL REFERENCES connections(name) ON DELETE CASCADE,
+    tool TEXT NOT NULL,
+    group_id INTEGER NOT NULL REFERENCES discord_groups(id) ON DELETE CASCADE,
+    PRIMARY KEY (connection, tool, group_id)
+);
+
 CREATE TABLE IF NOT EXISTS discord_channels (
     guild_id TEXT NOT NULL,
     channel_id TEXT NOT NULL,

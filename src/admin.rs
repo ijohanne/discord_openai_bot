@@ -315,6 +315,7 @@ struct McpPage<'a> {
     connections: Vec<ConnectionView>,
     draft: AddDraft,
     groups: Vec<ScopeView>,
+    dm_groups: Vec<ScopeView>,
     channels: Vec<ScopeView>,
 }
 
@@ -665,6 +666,16 @@ async fn show_mcp_with_policy(
             .collect::<Vec<_>>(),
         Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     };
+    let dm_groups: Vec<_> = groups
+        .iter()
+        .filter_map(|group| match group.scope {
+            ToolScope::Group(id) => Some(ScopeView::new(
+                ToolScope::GroupDirectMessages(id),
+                format!("{} in DMs", group.label),
+            )),
+            _ => None,
+        })
+        .collect();
     let channels = match app.db.managed_channels(&app.config).await {
         Ok(channels) => channels
             .into_iter()
@@ -749,6 +760,7 @@ async fn show_mcp_with_policy(
             let scope = grant.scope;
             let view = groups
                 .iter()
+                .chain(&dm_groups)
                 .chain(&channels)
                 .find(|option| option.scope == scope)
                 .cloned()
@@ -757,6 +769,7 @@ async fn show_mcp_with_policy(
                         ToolScope::DirectMessages => "Direct messages".into(),
                         ToolScope::Channel(key) => format!("Channel {}", key.channel),
                         ToolScope::Group(id) => format!("Group {id}"),
+                        ToolScope::GroupDirectMessages(id) => format!("Group {id} in DMs"),
                         ToolScope::Everyone => "Everyone".into(),
                     };
                     ScopeView::new(scope, label)
@@ -813,6 +826,7 @@ async fn show_mcp_with_policy(
         connections,
         draft,
         groups,
+        dm_groups,
         channels,
     })
 }
@@ -831,9 +845,17 @@ impl ToolView {
         self.grants.iter().any(|grant| grant.scope == *scope)
     }
 
-    fn can_grant(&self, groups: &[ScopeView], channels: &[ScopeView]) -> bool {
+    fn can_grant(
+        &self,
+        groups: &[ScopeView],
+        dm_groups: &[ScopeView],
+        channels: &[ScopeView],
+    ) -> bool {
         self.available
-            && (groups.iter().any(|group| !self.granted(&group.scope))
+            && (groups
+                .iter()
+                .chain(dm_groups)
+                .any(|group| !self.granted(&group.scope))
                 || self.read_only
                     && (!self.granted(&ToolScope::Everyone)
                         || !self.granted(&ToolScope::DirectMessages)

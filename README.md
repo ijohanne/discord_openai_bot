@@ -137,11 +137,12 @@ The bot supports MCP Streamable HTTP revisions 2025-03-26 through 2025-11-25 for
   {"type":"everyone"},
   {"type":"direct_messages"},
   {"type":"channel","guild_id":"111","channel_id":"222"},
-  {"type":"group","name":"point-editors"}
+  {"type":"group","name":"point-editors"},
+  {"type":"group_direct_messages","name":"point-editors"}
 ]
 ```
 
-Import validates the tool catalog and access targets before replacing the connection’s grants as a single transaction. An empty `grants` array clears that connection’s access.
+Choose a group in DMs to require group membership and a private conversation together. For a DM-only tool, grant only that scope. Import validates the tool catalog and access targets before replacing the connection’s grants as a single transaction. An empty `grants` array clears that connection’s access.
 
 ## Channels and scheduled updates
 

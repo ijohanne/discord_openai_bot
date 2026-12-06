@@ -84,7 +84,7 @@
                 <span class="sr-only" role="status"></span>
               </form>
               {% endfor %}
-              {% if tool.can_grant(groups, channels) %}
+              {% if tool.can_grant(groups, dm_groups, channels) %}
               <details>
                 <summary>Add access</summary>
                 <form class="tool-grant" method="post" action="/mcp">
@@ -103,6 +103,9 @@
                       {% endif %}
                       {% if !groups.is_empty() %}<optgroup label="Discord groups">
                         {% for group in groups %}{% if !tool.granted(group.scope) %}<option value="{{ group.value }}">{{ group.label }}</option>{% endif %}{% endfor %}
+                      </optgroup>{% endif %}
+                      {% if !dm_groups.is_empty() %}<optgroup label="Discord groups in DMs">
+                        {% for group in dm_groups %}{% if !tool.granted(group.scope) %}<option value="{{ group.value }}">{{ group.label }}</option>{% endif %}{% endfor %}
                       </optgroup>{% endif %}
                     </select>
                   </div>

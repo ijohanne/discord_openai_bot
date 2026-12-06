@@ -239,7 +239,8 @@ async fn scoped_tool_policies_round_trip_and_limit_each_request_context() {
         post(|Json(body): Json<Value>| async move {
             let expected = match body["input"][0]["content"].as_str().unwrap() {
                 "channel" | "schedule" => vec!["lookup_00"],
-                "dm" => vec!["edit", "lookup_01"],
+                "dm" => vec!["edit", "lookup_01", "lookup_02"],
+                "non-admin DM" => vec!["lookup_01"],
                 "group" => vec!["edit"],
                 "other channel" | "preview" => vec![],
                 input => panic!("Unexpected input {input}"),
@@ -293,6 +294,10 @@ label="member-list"
         .await
         .unwrap();
     app.db
+        .save_group(None, "members", true, &["103".into()])
+        .await
+        .unwrap();
+    app.db
         .add_connection(
             "test",
             &format!("{mcp_url}/mcp"),
@@ -336,6 +341,7 @@ label="member-list"
     );
     let mut policy = json!({"version":1,"connection":"test","grants":[
         {"tool":"lookup_01","scope":{"type":"direct_messages"}},
+        {"tool":"lookup_02","scope":{"type":"group_direct_messages","name":"point-editors"}},
         {"tool":"edit","scope":{"type":"group","name":"point-editors"}}
     ]});
     assert!(
@@ -365,11 +371,11 @@ label="member-list"
             .starts_with("attachment")
     );
     let exported: Value = exported_response.json().await.unwrap();
-    assert_eq!(exported["groups"], json!(["point-editors"]));
+    assert_eq!(exported["groups"], json!(["point-editors", "members"]));
     assert_eq!(exported["tools"].as_array().unwrap().len(), 21);
     assert!(!exported.to_string().contains("synthetic-admin-credential"));
     assert!(!exported.to_string().contains("fixture-public-connection"));
-    assert_eq!(exported["grants"].as_array().unwrap().len(), 3);
+    assert_eq!(exported["grants"].as_array().unwrap().len(), 4);
     assert!(
         import(&exported)
             .await
@@ -407,6 +413,13 @@ label="member-list"
             "dm",
             Requester::Discord {
                 user_id: 101,
+                channel: None,
+            },
+        ),
+        (
+            "non-admin DM",
+            Requester::Discord {
+                user_id: 103,
                 channel: None,
             },
         ),

@@ -64,6 +64,7 @@ pub enum ToolScope {
     DirectMessages,
     Channel(ChannelKey),
     Group(i64),
+    GroupDirectMessages(i64),
 }
 
 impl ToolScope {
@@ -73,6 +74,7 @@ impl ToolScope {
             Self::DirectMessages => "dm".into(),
             Self::Channel(channel) => format!("channel:{}:{}", channel.guild, channel.channel),
             Self::Group(group) => format!("group:{group}"),
+            Self::GroupDirectMessages(group) => format!("group-dm:{group}"),
         }
     }
 
@@ -86,13 +88,18 @@ impl ToolScope {
                     ChannelKey::from_ids(guild, channel).map(Self::Channel)
                 }
                 ("group", id) => id.parse().ok().filter(|id| *id > 0).map(Self::Group),
+                ("group-dm", id) => id
+                    .parse()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .map(Self::GroupDirectMessages),
                 _ => None,
             },
         }
     }
 
     pub fn permits_writes(self) -> bool {
-        matches!(self, Self::Group(_))
+        matches!(self, Self::Group(_) | Self::GroupDirectMessages(_))
     }
 }
 
@@ -214,8 +221,11 @@ impl Db {
     }
 
     pub async fn scoped_grants(&self, connection: &str) -> Result<Vec<ToolGrant>> {
-        let groups: Vec<(String, i64)> = query_as(
-            "SELECT tool, group_id FROM group_tool_grants WHERE connection=$1 ORDER BY tool, group_id",
+        let groups: Vec<(String, i64, i64)> = query_as(
+            "SELECT tool, group_id, CAST(0 AS BIGINT) AS direct FROM group_tool_grants WHERE connection=$1
+             UNION ALL
+             SELECT tool, group_id, CAST(1 AS BIGINT) AS direct FROM group_dm_tool_grants WHERE connection=$1
+             ORDER BY tool, group_id, direct",
         ).bind(connection).fetch_all(&self.pool).await.db()?;
         let channels: Vec<(String, String, String)> = query_as(
             "SELECT tool, guild_id, channel_id FROM channel_tool_grants WHERE connection=$1 ORDER BY tool, guild_id, channel_id",
@@ -228,9 +238,13 @@ impl Db {
                 .db()?;
         Ok(groups
             .into_iter()
-            .map(|(tool, group_id)| ToolGrant {
+            .map(|(tool, group_id, direct)| ToolGrant {
                 tool,
-                scope: ToolScope::Group(group_id),
+                scope: if direct == 0 {
+                    ToolScope::Group(group_id)
+                } else {
+                    ToolScope::GroupDirectMessages(group_id)
+                },
             })
             .chain(channels.into_iter().filter_map(|(tool, guild, channel)| {
                 ChannelKey::from_ids(&guild, &channel).map(|key| ToolGrant {
@@ -273,9 +287,12 @@ impl Db {
             return Ok(BTreeSet::new());
         };
         let rows = query_scalar(
-            "SELECT DISTINCT t.tool FROM group_tool_grants t JOIN discord_group_members m ON m.group_id=t.group_id
-             WHERE t.connection=$1 AND m.user_id=$2",
-        ).bind(connection).bind(id).fetch_all(&self.pool).await.db()?;
+            "SELECT t.tool FROM group_tool_grants t JOIN discord_group_members m ON m.group_id=t.group_id
+             WHERE t.connection=$1 AND m.user_id=$2
+             UNION
+             SELECT t.tool FROM group_dm_tool_grants t JOIN discord_group_members m ON m.group_id=t.group_id
+             WHERE t.connection=$1 AND m.user_id=$2 AND $3=1",
+        ).bind(connection).bind(id).bind(i64::from(requester.direct())).fetch_all(&self.pool).await.db()?;
         Ok(rows.into_iter().collect())
     }
 
@@ -306,6 +323,7 @@ impl Db {
             ToolScope::Everyone => query("DELETE FROM allowed_tools WHERE connection=$1 AND tool=$2").bind(name).bind(tool),
             ToolScope::DirectMessages => query("DELETE FROM dm_tool_grants WHERE connection=$1 AND tool=$2").bind(name).bind(tool),
             ToolScope::Group(id) => query("DELETE FROM group_tool_grants WHERE connection=$1 AND tool=$2 AND group_id=$3").bind(name).bind(tool).bind(id),
+            ToolScope::GroupDirectMessages(id) => query("DELETE FROM group_dm_tool_grants WHERE connection=$1 AND tool=$2 AND group_id=$3").bind(name).bind(tool).bind(id),
             ToolScope::Channel(key) => query("DELETE FROM channel_tool_grants WHERE connection=$1 AND tool=$2 AND guild_id=$3 AND channel_id=$4").bind(name).bind(tool).bind(key.guild.to_string()).bind(key.channel.to_string()),
         }.execute(&mut *tx).await.db()?;
         tx.commit().await.db()
@@ -323,6 +341,7 @@ impl Db {
         for statement in [
             "DELETE FROM allowed_tools WHERE connection=$1",
             "DELETE FROM group_tool_grants WHERE connection=$1",
+            "DELETE FROM group_dm_tool_grants WHERE connection=$1",
             "DELETE FROM channel_tool_grants WHERE connection=$1",
             "DELETE FROM dm_tool_grants WHERE connection=$1",
         ] {
@@ -381,6 +400,11 @@ async fn insert_scope(
                 SELECT $1,$2,id FROM discord_groups WHERE id=$3 ON CONFLICT(connection,tool,group_id) DO UPDATE SET tool=excluded.tool")
                 .bind(name).bind(tool).bind(id).execute(&mut **tx).await.db()?
         }
+        ToolScope::GroupDirectMessages(id) => {
+            query("INSERT INTO group_dm_tool_grants(connection,tool,group_id)
+                SELECT $1,$2,id FROM discord_groups WHERE id=$3 ON CONFLICT(connection,tool,group_id) DO UPDATE SET tool=excluded.tool")
+                .bind(name).bind(tool).bind(id).execute(&mut **tx).await.db()?
+        }
         ToolScope::Channel(key) => {
             let guild = key.guild.to_string();
             let channel = key.channel.to_string();
@@ -396,7 +420,9 @@ async fn insert_scope(
         }
     }.rows_affected();
     match (rows, scope) {
-        (0, ToolScope::Group(_)) => Err("That Discord group no longer exists."),
+        (0, ToolScope::Group(_) | ToolScope::GroupDirectMessages(_)) => {
+            Err("That Discord group no longer exists.")
+        }
         (0, ToolScope::Channel(_)) => Err("That Discord channel is no longer saved."),
         _ => Ok(()),
     }
