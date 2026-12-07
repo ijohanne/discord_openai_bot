@@ -214,7 +214,7 @@ async fn run_preview(app: &App, form: &ScriptForm) -> Result<PreviewOutput> {
         .try_acquire()
         .map_err(|_| "The bot is busy. Try again shortly.")?;
     let attempt = app.db.begin_schedule_preview().await?;
-    let result = lua::run(app, &form.source, requester).await;
+    let result = lua::run(app, attempt.id, &form.source, requester).await;
     discord::finish(app, attempt.id, result.as_ref().err().copied()).await;
     Ok(format_preview(app, &result?))
 }

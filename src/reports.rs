@@ -44,7 +44,7 @@ impl Program {
     pub async fn run(&self, app: &App, attempt: &Attempt, requester: Requester) -> Result<String> {
         match self {
             Self::Prompt(prompt) => app.answer(attempt, prompt, requester).await,
-            Self::Lua(source) => lua::run(app, source, requester).await,
+            Self::Lua(source) => lua::run(app, attempt.id, source, requester).await,
         }
     }
 }

@@ -9,6 +9,7 @@ mod mcp;
 mod oauth;
 mod reports;
 mod schedules;
+mod telemetry;
 mod workflow;
 
 use std::{
@@ -96,6 +97,7 @@ async fn run() -> Result<()> {
     let gateway = tokio::spawn(discord::listen(Arc::clone(&app)));
     let scheduler = tokio::spawn(schedules::run(Arc::clone(&app)));
     let conversation_expiry = tokio::spawn(conversation::expire(Arc::clone(&app)));
+    let diagnostics_expiry = tokio::spawn(telemetry::expire(app.db.clone()));
     eprintln!("Admin HTTP listener is ready.");
     let result = axum::serve(listener, admin::router(app))
         .with_graceful_shutdown(shutdown())
@@ -103,6 +105,7 @@ async fn run() -> Result<()> {
     gateway.abort();
     scheduler.abort();
     conversation_expiry.abort();
+    diagnostics_expiry.abort();
     result.map_err(|_| "Admin HTTP listener stopped unexpectedly")
 }
 

@@ -441,7 +441,7 @@ async fn deliver(app: &App, run: &ScheduleRun, started: DateTime<Utc>) -> Result
         started,
     };
     let text = match &run.script {
-        Some(source) => reports::lua::run(app, source, requester).await?,
+        Some(source) => reports::lua::run(app, run.attempt.id, source, requester).await?,
         None => {
             app.answer(&run.attempt, &schedule.prompt, requester)
                 .await?

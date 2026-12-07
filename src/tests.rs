@@ -699,19 +699,28 @@ async fn lua_reports_preview_publish_run_and_rollback_without_model_usage() {
         1
     );
     assert!(app.db.overview(7).await.unwrap().models.is_empty());
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT CAST(count(*) AS BIGINT) FROM mcp_tool_calls WHERE tool='lookup' AND status='succeeded'",
+    )
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(logged, 3);
 
     let report_requester = Requester::Report {
         user_id: 101,
         channel: None,
     };
-    assert_eq!(crate::reports::lua::run(&app, "return tostring(io == nil and os == nil and package == nil and load == nil and debug == nil and coroutine == nil)", report_requester).await.unwrap(), "true");
+    let attempt = app.db.begin_schedule_preview().await.unwrap();
+    assert_eq!(crate::reports::lua::run(&app, attempt.id, "return tostring(io == nil and os == nil and package == nil and load == nil and debug == nil and coroutine == nil)", report_requester).await.unwrap(), "true");
     assert_eq!(
-        crate::reports::lua::run(&app, "while true do end", report_requester).await,
+        crate::reports::lua::run(&app, attempt.id, "while true do end", report_requester).await,
         Err("The Lua report exceeded its execution limit")
     );
     assert_eq!(
         crate::reports::lua::run(
             &app,
+            attempt.id,
             r#"return mcp("test","edit",{points=1})"#,
             report_requester
         )
@@ -988,6 +997,7 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
             Default::default(),
             &app.secrets,
             1000,
+            None,
         )
         .await
         .unwrap();
@@ -1006,10 +1016,163 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
                     .collect(),
                 &app.secrets,
                 1000,
+                None,
             )
             .await,
         Err("MCP response exceeded the transport size limit")
     );
+}
+
+#[tokio::test]
+async fn mcp_diagnostics_record_safe_selectors_http_and_tool_errors_and_expire() {
+    let app = App::new(
+        Config::default(),
+        Secrets::fixture(&[]),
+        Db::fixture().await,
+        "form-token".into(),
+    )
+    .unwrap();
+    let url = serve(Router::new().route(
+        "/mcp",
+        post(|Json(body): Json<Value>| async move {
+            let id = &body["id"];
+            let result = match body["method"].as_str().unwrap() {
+                "initialize" => {
+                    json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
+                }
+                "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                "tools/list" => json!({"tools":[{
+                    "name":"lookup", "annotations":{"readOnlyHint":true},
+                    "inputSchema":{"type":"object","properties":{
+                        "family":{"type":"string"}, "range":{"type":"string"}, "search":{"type":"string"}
+                    }}
+                }]}),
+                "tools/call" => match body["params"]["arguments"]["range"].as_str() {
+                    Some("7d") => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    Some("90d") => {
+                        json!({"isError":true,"structuredContent":{
+                            "code":"invalid_arguments","message":"private tool error"
+                        }})
+                    }
+                    Some("24h") => return Json(json!({
+                        "jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"private protocol error"}
+                    })).into_response(),
+                    _ => json!({"structuredContent":{"name":"private lookup result"}}),
+                },
+                method => panic!("unexpected MCP method {method}"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+        }),
+    ))
+    .await;
+    let mut catalog = crate::mcp::Catalog::discover(
+        &app.http,
+        &format!("{url}/mcp").parse().unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let attempt = app.db.begin_schedule_preview().await.unwrap();
+    let log = || crate::telemetry::ToolLog {
+        db: &app.db,
+        attempt: attempt.id,
+        requester: Requester::Preview,
+        connection: "test",
+    };
+    for (range, family) in [
+        ("30d", "clan_metrics"),
+        ("7d", "private-identifier"),
+        ("90d", "clan_metrics"),
+        ("24h", "clan_metrics"),
+    ] {
+        let args = json!({"family":family,"range":range,"search":"person@example.test"});
+        let _ = catalog
+            .call(
+                "lookup",
+                &Default::default(),
+                args.as_object().unwrap().clone(),
+                &app.secrets,
+                24,
+                Some(log()),
+            )
+            .await;
+    }
+    let _interrupted = log()
+        .start("lookup", &json!({}), &app.secrets)
+        .await
+        .unwrap();
+    app.db
+        .finish(attempt.id, Some("Reply timed out"))
+        .await
+        .unwrap();
+
+    let rows = sqlx::query_as::<_, (String, String, String, String, String, Option<i64>, Option<i64>, Option<String>, Option<i64>)>(
+        "SELECT source,connection,tool,selectors,status,http_status,rpc_error_code,tool_error_code,result_trimmed
+         FROM mcp_tool_calls WHERE attempt=$1 ORDER BY id",
+    )
+    .bind(attempt.id)
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap();
+    let expected = [
+        (
+            json!({"family":"clan_metrics","range":"30d"}),
+            "succeeded",
+            Some(200),
+            None,
+            None,
+            Some(1),
+        ),
+        (
+            json!({"range":"7d"}),
+            "failed",
+            Some(503),
+            None,
+            None,
+            Some(0),
+        ),
+        (
+            json!({"family":"clan_metrics","range":"90d"}),
+            "tool_error",
+            Some(200),
+            None,
+            Some("invalid_arguments"),
+            Some(1),
+        ),
+        (
+            json!({"family":"clan_metrics","range":"24h"}),
+            "failed",
+            Some(200),
+            Some(-32602),
+            None,
+            Some(0),
+        ),
+        (json!({}), "interrupted", None, None, None, None),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (selectors, status, http, rpc, tool_error, trimmed)) in rows.into_iter().zip(expected)
+    {
+        assert_eq!((&*row.0, &*row.1, &*row.2), ("preview", "test", "lookup"));
+        assert_eq!(serde_json::from_str::<Value>(&row.3).unwrap(), selectors);
+        assert_eq!(
+            (&*row.4, row.5, row.6, row.7.as_deref(), row.8),
+            (status, http, rpc, tool_error, trimmed)
+        );
+    }
+
+    let now = Utc::now().timestamp();
+    sqlx::query("UPDATE mcp_tool_calls SET started_at=$1 WHERE status='failed'")
+        .bind(now - 30 * 24 * 60 * 60)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    crate::telemetry::prune(&app.db, now).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT CAST(count(*) AS BIGINT) FROM mcp_tool_calls")
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 3);
 }
 
 #[tokio::test]
@@ -1943,6 +2106,13 @@ async fn read_only_lookup_counts_both_api_calls_and_prompt_rollback() {
     );
     app.db.finish(attempt.id, None).await.unwrap();
 
+    let diagnostic: (String, String, i64) =
+        sqlx::query_as("SELECT tool,status,http_status FROM mcp_tool_calls WHERE attempt=$1")
+            .bind(attempt.id)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(diagnostic, ("lookup".into(), "succeeded".into(), 200));
     let calls = fixture.calls.lock().unwrap().clone();
     assert_eq!(
         calls,

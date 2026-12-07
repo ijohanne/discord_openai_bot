@@ -21,6 +21,11 @@ const TABLES: &[(&str, &str, bool)] = &[
         "id,attempt,model,input,cached,output,estimated_usd",
         true,
     ),
+    (
+        "mcp_tool_calls",
+        "id,attempt,started_at,source,connection,tool,selectors,status,duration_ms,http_status,rpc_error_code,tool_error_code,result_trimmed,failure",
+        true,
+    ),
     ("connections", "name,endpoint", false),
     ("allowed_tools", "connection,tool", false),
     (

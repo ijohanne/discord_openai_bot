@@ -249,9 +249,14 @@ impl Db {
     }
 
     pub async fn recover_attempts(&self) -> Result<()> {
+        let mut tx = self.transaction().await?;
         query("UPDATE attempts SET status='failed', failure='Interrupted by service restart' WHERE status='running'")
-            .execute(&self.pool).await.db()?;
-        Ok(())
+            .execute(&mut *tx).await.db()?;
+        query("UPDATE mcp_tool_calls SET status='interrupted' WHERE status='running'")
+            .execute(&mut *tx)
+            .await
+            .db()?;
+        tx.commit().await.db()
     }
 
     pub(crate) async fn transaction(&self) -> Result<Transaction<'_, Any>> {
@@ -323,14 +328,22 @@ impl Db {
         } else {
             "completed"
         };
+        let mut tx = self.transaction().await?;
         query("UPDATE attempts SET status=$1, failure=$2 WHERE id=$3")
             .bind(status)
             .bind(failure)
             .bind(attempt)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .db()?;
-        Ok(())
+        query(
+            "UPDATE mcp_tool_calls SET status='interrupted' WHERE attempt=$1 AND status='running'",
+        )
+        .bind(attempt)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+        tx.commit().await.db()
     }
 
     pub async fn prompts(&self) -> Result<Prompts> {

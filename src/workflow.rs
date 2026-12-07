@@ -22,6 +22,7 @@ use crate::{
     discord::Gateway,
     mcp::{Catalog, ToolOutput},
     oauth::OAuthRuntime,
+    telemetry::ToolLog,
 };
 
 const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
@@ -66,13 +67,15 @@ struct Binding {
 pub struct ReportTools {
     connections: BTreeMap<String, (Vec<Catalog>, Vec<Binding>)>,
     remaining: usize,
+    attempt: i64,
 }
 
 impl ReportTools {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &App, attempt: i64) -> Self {
         Self {
             connections: BTreeMap::new(),
             remaining: app.config.limits.max_tool_calls,
+            attempt,
         }
     }
 
@@ -115,6 +118,7 @@ impl ReportTools {
                 requester,
                 args,
                 MAX_SCRIPT_TOOL_RESULT_BYTES,
+                self.attempt,
             )
             .await?
         {
@@ -466,7 +470,7 @@ impl App {
                     .ok_or("OpenAI omitted a tool call ID")?;
                 let name = call["name"].as_str().ok_or("OpenAI omitted a tool name")?;
                 let output = match self
-                    .execute(call, &bindings, &mut catalogs, requester)
+                    .execute(call, &bindings, &mut catalogs, requester, attempt.id)
                     .await?
                 {
                     ToolOutput::Data(data) => {
@@ -556,6 +560,7 @@ impl App {
         bindings: &[Binding],
         catalogs: &mut [Catalog],
         requester: Requester,
+        attempt: i64,
     ) -> Result<ToolOutput> {
         let binding = bindings
             .iter()
@@ -575,6 +580,7 @@ impl App {
             requester,
             args,
             self.config.limits.max_tool_result_bytes,
+            attempt,
         )
         .await
     }
@@ -586,6 +592,7 @@ impl App {
         requester: Requester,
         args: Map<String, Value>,
         max_result_bytes: usize,
+        attempt: i64,
     ) -> Result<ToolOutput> {
         if requester.report() && !binding.read_only {
             return Err("Report prompts can only use read-only MCP tools");
@@ -645,6 +652,12 @@ impl App {
                 args,
                 &self.secrets,
                 max_result_bytes,
+                Some(ToolLog {
+                    db: &self.db,
+                    attempt,
+                    requester,
+                    connection: &binding.connection,
+                }),
             )
             .await
     }

@@ -53,11 +53,11 @@ pub fn validate(source: &str) -> Result<()> {
         .map_err(|_| "The report has a Lua syntax error")
 }
 
-pub async fn run(app: &App, source: &str, requester: Requester) -> Result<String> {
+pub async fn run(app: &App, attempt: i64, source: &str, requester: Requester) -> Result<String> {
     let timeout = Duration::from_secs(app.config.limits.timeout_seconds);
     tokio::time::timeout(
         timeout,
-        execute(app, source, requester, Instant::now() + timeout),
+        execute(app, attempt, source, requester, Instant::now() + timeout),
     )
     .await
     .map_err(|_| "The Lua report timed out")?
@@ -65,6 +65,7 @@ pub async fn run(app: &App, source: &str, requester: Requester) -> Result<String
 
 async fn execute(
     app: &App,
+    attempt: i64,
     source: &str,
     requester: Requester,
     deadline: Instant,
@@ -138,7 +139,7 @@ async fn execute(
     .map_err(|_| SETUP)?;
     let thread = lua.create_thread(function).map_err(|_| SETUP)?;
     let mut resume_with = Value::Nil;
-    let mut tools = ReportTools::new(app);
+    let mut tools = ReportTools::new(app, attempt);
     loop {
         let mut output: MultiValue = thread.resume(resume_with).map_err(|error| {
             if remaining.load(Ordering::Relaxed) == 0 || Instant::now() >= deadline {

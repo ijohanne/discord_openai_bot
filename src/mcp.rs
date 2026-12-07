@@ -6,7 +6,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::config::{Endpoint, Result, Secrets, ToolPolicy, identifier, redact_json};
+use crate::{
+    config::{Endpoint, Result, Secrets, ToolPolicy, identifier, redact_json},
+    telemetry::{CallDetails, ToolLog},
+};
 
 const MAX_CONTROL_WIRE_BYTES: usize = 256 * 1024;
 const MAX_TOOL_WIRE_BYTES: usize = 4 * 1024 * 1024;
@@ -84,7 +87,7 @@ impl Session {
                     "capabilities": {},
                     "clientInfo": {"name": "discord-ai-bot", "version": env!("CARGO_PKG_VERSION")}
                 }
-            }))
+            }), None)
             .await?;
         session.session_id = response.headers().get("mcp-session-id").cloned();
         let init = rpc_result(read_rpc(response, 0, MAX_CONTROL_WIRE_BYTES).await?)?;
@@ -96,9 +99,12 @@ impl Session {
         }
         session.protocol = Some(version.to_owned());
         let reply = session
-            .send(json!({
-                "jsonrpc": "2.0", "method": "notifications/initialized"
-            }))
+            .send(
+                json!({
+                    "jsonrpc": "2.0", "method": "notifications/initialized"
+                }),
+                None,
+            )
             .await?;
         if reply.status() != StatusCode::ACCEPTED && reply.status() != StatusCode::NO_CONTENT {
             return Err("MCP server rejected the initialization notification");
@@ -118,7 +124,7 @@ impl Session {
         }
     }
 
-    async fn send(&self, body: Value) -> Result<Response> {
+    async fn send(&self, body: Value, status: Option<&mut Option<i64>>) -> Result<Response> {
         let mut request = self
             .http
             .post(self.url.clone())
@@ -137,6 +143,9 @@ impl Session {
             .send()
             .await
             .map_err(|_| "MCP endpoint could not be reached")?;
+        if let Some(status) = status {
+            *status = Some(i64::from(response.status().as_u16()));
+        }
         match response.status() {
             status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -146,20 +155,32 @@ impl Session {
         }
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut details: Option<&mut CallDetails>,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let response = self
-            .send(json!({
-                "jsonrpc": "2.0", "id": id, "method": method, "params": params
-            }))
+            .send(
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+                details
+                    .as_deref_mut()
+                    .map(|details| &mut details.http_status),
+            )
             .await?;
         let limit = if matches!(method, "tools/list" | "tools/call") {
             MAX_TOOL_WIRE_BYTES
         } else {
             MAX_CONTROL_WIRE_BYTES
         };
-        rpc_result(read_rpc(response, id, limit).await?)
+        let reply = read_rpc(response, id, limit).await?;
+        if let Some(details) = details {
+            details.rpc_error_code = reply.pointer("/error/code").and_then(Value::as_i64);
+        }
+        rpc_result(reply)
     }
 }
 
@@ -200,7 +221,7 @@ impl Catalog {
             let params = cursor
                 .as_ref()
                 .map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
-            let page: Page = serde_json::from_value(session.rpc("tools/list", params).await?)
+            let page: Page = serde_json::from_value(session.rpc("tools/list", params, None).await?)
                 .map_err(|_| "Invalid MCP tool catalog")?;
             for mut tool in page.tools {
                 tool.read_only = !endpoint
@@ -250,6 +271,7 @@ impl Catalog {
         mut args: Map<String, Value>,
         secrets: &Secrets,
         max_bytes: usize,
+        log: Option<ToolLog<'_>>,
     ) -> Result<ToolOutput> {
         let tool = self
             .tools
@@ -267,31 +289,51 @@ impl Catalog {
         if original != args {
             return Err("MCP arguments contained credential material");
         }
-        let reply = self
-            .session
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": name, "arguments": args
-                }),
-            )
-            .await?;
-        if reply["isError"] == true {
-            if tool.read_only {
+        let recording = if let Some(log) = log {
+            log.start(name, &args, secrets).await
+        } else {
+            None
+        };
+        let mut details = CallDetails::default();
+        let result = async {
+            let reply = self
+                .session
+                .rpc(
+                    "tools/call",
+                    json!({"name": name, "arguments": args}),
+                    Some(&mut details),
+                )
+                .await?;
+            if reply["isError"] == true {
+                details.record_tool_error(
+                    reply
+                        .pointer("/structuredContent/code")
+                        .and_then(Value::as_str),
+                );
+                if !tool.read_only {
+                    return Err("MCP tool reported a failure");
+                }
                 let mut error = tool_read_error(&reply, tool);
                 secrets.redact_json(&mut error);
                 redact_json(&mut error, &|text| self.session.redact_token(text));
-                return Ok(ToolOutput::ReadError(trim_bytes(
-                    &error.to_string(),
-                    max_bytes,
-                )));
+                let error = error.to_string();
+                details.result_trimmed = error.len() > max_bytes;
+                return Ok(ToolOutput::ReadError(trim_bytes(&error, max_bytes)));
             }
-            return Err("MCP tool reported a failure");
+            let mut data = result_data(&reply, policy)?;
+            secrets.redact_json(&mut data);
+            redact_json(&mut data, &|text| self.session.redact_token(text));
+            let data = data.to_string();
+            details.result_trimmed = data.len() > max_bytes;
+            Ok(ToolOutput::Data(trim_bytes(&data, max_bytes)))
         }
-        let mut data = result_data(&reply, policy)?;
-        secrets.redact_json(&mut data);
-        redact_json(&mut data, &|text| self.session.redact_token(text));
-        Ok(ToolOutput::Data(trim_bytes(&data.to_string(), max_bytes)))
+        .await;
+        if let Some(recording) = recording {
+            recording
+                .finish(details, result.as_ref().err().copied())
+                .await;
+        }
+        result
     }
 }
 

@@ -168,6 +168,17 @@ Discord follow-ups use up to three recent exchanges between the bot and the same
 
 The app persists Discord message IDs for deduplication, attempt status and timings, prompt version IDs, and API usage. It keeps mention text, preview input, MCP results, and answer text in memory only. API calls use `store: false`, and the bot sends accumulated tool context only within the current turn. On restart, interrupted attempts are recorded as failures. Those Discord message IDs stay claimed to avoid duplicate replies, including after an ambiguous delivery. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
 
+The `mcp_tool_calls` table records dispatched tool calls across Discord, reports, and previews. Each row links to an existing attempt and records the connection and tool names, request context, elapsed milliseconds, outcome, HTTP status, available protocol or recognized tool error codes, and whether the result was trimmed. The `selectors` column contains JSON with approved categorical values such as `family`, `range`, and `view`. Free-form inputs and result data stay in memory. An hourly job prunes records at 30 days. Database backups follow the host's backup retention.
+
+Summarize observed calls with this query on either database backend.
+
+```sql
+SELECT connection, tool, selectors, status, count(*) AS calls
+FROM mcp_tool_calls
+GROUP BY connection, tool, selectors, status
+ORDER BY calls DESC;
+```
+
 ## First deployment check
 
 - Start the NixOS unit and confirm **Connected** and the intended guild/channel pair in the dashboard.

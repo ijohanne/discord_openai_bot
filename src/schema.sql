@@ -39,6 +39,26 @@ CREATE TABLE IF NOT EXISTS model_calls (
 
 CREATE INDEX IF NOT EXISTS model_calls_attempt ON model_calls(attempt);
 
+CREATE TABLE IF NOT EXISTS mcp_tool_calls (
+    id INTEGER PRIMARY KEY,
+    attempt INTEGER NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
+    started_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    connection TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    selectors TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','succeeded','tool_error','failed','interrupted')),
+    duration_ms INTEGER,
+    http_status INTEGER,
+    rpc_error_code INTEGER,
+    tool_error_code TEXT,
+    result_trimmed INTEGER,
+    failure TEXT
+);
+
+CREATE INDEX IF NOT EXISTS mcp_tool_calls_started_at ON mcp_tool_calls(started_at);
+CREATE INDEX IF NOT EXISTS mcp_tool_calls_attempt ON mcp_tool_calls(attempt);
+
 CREATE TABLE IF NOT EXISTS connections (
     name TEXT PRIMARY KEY,
     endpoint TEXT NOT NULL UNIQUE
