@@ -8,9 +8,11 @@ use crate::{
     access::Requester,
     config::{Result, Secrets, identifier},
     db::{Db, StorageResult},
+    mcp::trim_bytes,
 };
 
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+const MAX_CASE_TEXT_BYTES: usize = 16 * 1024;
 
 // Keep telemetry vocabulary independent of free-form model arguments and endpoint schemas.
 const SELECTORS: &[(&str, &[&str])] = &[
@@ -200,10 +202,83 @@ pub async fn expire(db: Db) {
 }
 
 pub(crate) async fn prune(db: &Db, now: i64) -> Result<()> {
+    let cutoff = now - RETENTION_SECONDS;
+    let mut tx = db.transaction().await?;
     query("DELETE FROM mcp_tool_calls WHERE started_at <= $1")
-        .bind(now - RETENTION_SECONDS)
-        .execute(&db.pool)
+        .bind(cutoff)
+        .execute(&mut *tx)
         .await
         .db()?;
-    Ok(())
+    query("DELETE FROM research_cases WHERE captured_at <= $1")
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    tx.commit().await.db()
+}
+
+pub async fn capture_question(db: &Db, secrets: &Secrets, attempt: i64, input: &str) -> bool {
+    if query(
+        "INSERT INTO research_cases (attempt,captured_at,question) VALUES ($1,$2,$3)
+         ON CONFLICT(attempt) DO NOTHING",
+    )
+    .bind(attempt)
+    .bind(Utc::now().timestamp())
+    .bind(redacted_case_text(secrets, input))
+    .execute(&db.pool)
+    .await
+    .is_err()
+    {
+        eprintln!("Could not capture question for assistant research");
+        return false;
+    }
+    true
+}
+
+pub async fn capture_reply(db: &Db, secrets: &Secrets, attempt: i64, reply: &str) {
+    if query("UPDATE research_cases SET reply=$2 WHERE attempt=$1 AND reply IS NULL")
+        .bind(attempt)
+        .bind(redacted_case_text(secrets, reply))
+        .execute(&db.pool)
+        .await
+        .is_err()
+    {
+        eprintln!("Could not capture reply for assistant research");
+    }
+}
+
+fn redacted_case_text(secrets: &Secrets, text: &str) -> String {
+    let text = secrets.redact(text);
+    let mut redacted = String::new();
+    let mut after_credential_label = false;
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        let token = chunk.trim_end_matches(char::is_whitespace);
+        if !token.is_empty() {
+            let token_value = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let lower = token_value.to_ascii_lowercase();
+            let credential_label = matches!(
+                lower.as_str(),
+                "bearer" | "password" | "api_key" | "access_token" | "refresh_token"
+            );
+            let snowflake = (17..=20).contains(&token_value.len())
+                && token_value.bytes().all(|byte| byte.is_ascii_digit());
+            let sensitive = after_credential_label
+                || snowflake
+                || token.contains(['@', '＠'])
+                || token.contains("://")
+                || token.contains("<#")
+                || lower.contains("www.")
+                || ["sk-", "ghp_", "github_pat_", "xoxb-", "mfa."]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+                || ["password=", "api_key=", "access_token=", "refresh_token="]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix));
+            redacted.push_str(if sensitive { "[redacted]" } else { token });
+            after_credential_label =
+                credential_label || (after_credential_label && matches!(token, "=" | ":"));
+        }
+        redacted.push_str(&chunk[token.len()..]);
+    }
+    trim_bytes(&redacted, MAX_CASE_TEXT_BYTES)
 }

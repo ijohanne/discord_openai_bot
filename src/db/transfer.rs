@@ -26,6 +26,11 @@ const TABLES: &[(&str, &str, bool)] = &[
         "id,attempt,started_at,source,connection,tool,selectors,status,duration_ms,http_status,rpc_error_code,tool_error_code,result_trimmed,failure",
         true,
     ),
+    (
+        "research_cases",
+        "attempt,captured_at,question,reply",
+        false,
+    ),
     ("connections", "name,endpoint", false),
     ("allowed_tools", "connection,tool", false),
     (

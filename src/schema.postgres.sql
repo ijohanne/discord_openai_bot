@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS mcp_tool_calls (
 CREATE INDEX IF NOT EXISTS mcp_tool_calls_started_at ON mcp_tool_calls(started_at);
 CREATE INDEX IF NOT EXISTS mcp_tool_calls_attempt ON mcp_tool_calls(attempt);
 
+CREATE TABLE IF NOT EXISTS research_cases (
+    attempt BIGINT PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE,
+    captured_at BIGINT NOT NULL,
+    question TEXT NOT NULL,
+    reply TEXT
+);
+
+CREATE INDEX IF NOT EXISTS research_cases_captured_at ON research_cases(captured_at);
+
 CREATE TABLE IF NOT EXISTS connections (
     name TEXT PRIMARY KEY,
     endpoint TEXT NOT NULL UNIQUE

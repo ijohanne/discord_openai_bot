@@ -29,6 +29,7 @@ pub struct Config {
     pub legacy_oauth_dir: Option<PathBuf>,
     pub model: String,
     pub channels: Vec<Channel>,
+    pub research_capture_channels: Vec<ResearchChannel>,
     pub limits: Limits,
     pub mcp: BTreeMap<String, Endpoint>,
     pub prices: BTreeMap<String, Price>,
@@ -44,6 +45,7 @@ impl Default for Config {
             legacy_oauth_dir: None,
             model: "gpt-6-luna".into(),
             channels: Vec::new(),
+            research_capture_channels: Vec::new(),
             limits: Limits::default(),
             mcp: BTreeMap::new(),
             prices: BTreeMap::from([(
@@ -65,6 +67,13 @@ pub struct Channel {
     pub channel_id: String,
     #[serde(default)]
     pub label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResearchChannel {
+    pub guild_id: String,
+    pub channel_id: String,
 }
 
 #[derive(Deserialize)]
@@ -180,6 +189,12 @@ impl Config {
         })
     }
 
+    pub fn captures_research(&self, key: crate::channels::ChannelKey) -> bool {
+        self.research_capture_channels.iter().any(|entry| {
+            entry.guild_id.parse() == Ok(key.guild) && entry.channel_id.parse() == Ok(key.channel)
+        })
+    }
+
     fn validate(&self, production: bool) -> Result<()> {
         if let Some(url) = &self.admin_public_url
             && (!endpoint_url_allowed(url, false)
@@ -210,6 +225,17 @@ impl Config {
             match ids {
                 (Ok(guild), Ok(id)) if guild > 0 && id > 0 && channels.insert((guild, id)) => {}
                 _ => return Err("Invalid or duplicate Discord channel allowlist entry"),
+            }
+        }
+        channels.clear();
+        for channel in &self.research_capture_channels {
+            let ids = (
+                channel.guild_id.parse::<u64>(),
+                channel.channel_id.parse::<u64>(),
+            );
+            match ids {
+                (Ok(guild), Ok(id)) if guild > 0 && id > 0 && channels.insert((guild, id)) => {}
+                _ => return Err("Invalid or duplicate Discord research capture channel"),
             }
         }
         if self.mcp.len() > 8 {

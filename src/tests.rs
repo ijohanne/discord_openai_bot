@@ -1024,6 +1024,127 @@ async fn large_mcp_payloads_fit_the_wire_limit_and_tool_results_are_trimmed() {
 }
 
 #[tokio::test]
+async fn research_cases_capture_only_opted_in_requests_and_delivered_replies() {
+    let url = serve(
+        Router::new()
+            .route(
+                "/responses",
+                post(|Json(body): Json<Value>| async move {
+                    if body["input"].as_array().and_then(|history| history.last())
+                        .and_then(|message| message["content"].as_str()) == Some("Fail me") {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    Json(json!({
+                        "status":"completed","model":"gpt-6-luna","usage":{"input_tokens":10,"output_tokens":5},
+                        "output":[{"type":"message","role":"assistant","content":[
+                            {"type":"output_text","text":"Clan wealth rose. Email player@example.test or see https://example.test/secret."}
+                        ]}]
+                    })).into_response()
+                }),
+            )
+            .route(
+                "/channels/{channel}/messages",
+                post(|| async { StatusCode::CREATED }),
+            ),
+    )
+    .await;
+    let config = toml::from_str::<Config>(
+        r#"
+        [[channels]]
+        guild_id = "1"
+        channel_id = "2"
+        [[channels]]
+        guild_id = "1"
+        channel_id = "3"
+        [[research_capture_channels]]
+        guild_id = "1"
+        channel_id = "2"
+        "#,
+    )
+    .unwrap();
+    let app = App::with_test_discord(
+        App::with_test_responses(
+            App::new(
+                config,
+                Secrets::fixture(&[
+                    ("OPENAI_API_KEY", "synthetic-openai-credential"),
+                    ("DISCORD_BOT_TOKEN", "synthetic-discord-credential"),
+                ]),
+                Db::fixture().await,
+                "form-token".into(),
+            )
+            .unwrap(),
+            format!("{url}/responses"),
+        ),
+        url,
+    );
+    app.db
+        .save_group(None, "test-dm", true, &["101".into()])
+        .await
+        .unwrap();
+    for (message, guild, channel, input) in [
+        (
+            201,
+            Some(1),
+            2,
+            "How did wealth change? <@101> password = fake-pass",
+        ),
+        (202, Some(1), 2, "Fail me"),
+        (203, Some(1), 3, "This channel isn't captured"),
+        (
+            204,
+            None,
+            2,
+            "A private DM even with the same channel number",
+        ),
+    ] {
+        let attempt = app.db.begin_reply(message).await.unwrap().unwrap();
+        crate::discord::process(
+            &app,
+            attempt,
+            (guild, channel),
+            message,
+            input.into(),
+            Requester::Discord {
+                user_id: 101,
+                channel: guild.map(|guild| ChannelKey { guild, channel }),
+            },
+        )
+        .await;
+    }
+
+    let rows = sqlx::query_as::<_, (String, String, String, i64)>(
+        "SELECT r.question,r.reply,a.status,CAST((SELECT count(*) FROM model_calls m WHERE m.attempt=a.id) AS BIGINT)
+         FROM research_cases r JOIN attempts a ON a.id=r.attempt ORDER BY a.id",
+    )
+    .fetch_all(&app.db.pool).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].0,
+        "How did wealth change? [redacted] password [redacted] [redacted]"
+    );
+    assert_eq!(
+        rows[0].1,
+        "Clan wealth rose. Email [redacted] or see [redacted]"
+    );
+    assert_eq!((&*rows[0].2, rows[0].3), ("completed", 1));
+    assert_eq!((&*rows[1].0, &*rows[1].2), ("Fail me", "failed"));
+    assert_eq!(
+        rows[1].1,
+        "I couldn’t complete that request. Please try again."
+    );
+
+    crate::telemetry::prune(&app.db, Utc::now().timestamp() + 31 * 24 * 60 * 60)
+        .await
+        .unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT CAST(count(*) AS BIGINT) FROM research_cases")
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
 async fn mcp_diagnostics_record_safe_selectors_http_and_tool_errors_and_expire() {
     let app = App::new(
         Config::default(),

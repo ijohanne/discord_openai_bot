@@ -89,6 +89,7 @@ pub async fn listen(app: Arc<App>) {
                             process(&app, attempt, (guild, channel), id, input, requester).await;
                         });
                     } else {
+                        capture_research_question(&app, attempt.id, requester, &input).await;
                         finish(&app, attempt.id, Some("Reply concurrency limit reached")).await;
                     }
                 }
@@ -168,6 +169,7 @@ pub(crate) async fn process(
     input: String,
     requester: Requester,
 ) {
+    let captured = capture_research_question(app, attempt.id, requester, &input).await;
     let answer = async {
         if input.is_empty() {
             return Ok(Answer {
@@ -213,6 +215,9 @@ pub(crate) async fn process(
     match answer {
         Ok(answer) => {
             let delivery = post(app, channel, &nonce, &answer.text).await;
+            if captured && let Ok(rendered) = &delivery {
+                crate::telemetry::capture_reply(&app.db, &app.secrets, attempt.id, rendered).await;
+            }
             if let Ok(ref rendered) = delivery
                 && let Some(turn) = answer.pending_turn
             {
@@ -235,9 +240,30 @@ pub(crate) async fn process(
                 CONTEXT_CHANGED => "My access changed while I was answering. Please ask again.",
                 _ => "I couldn’t complete that request. Please try again.",
             };
-            let _ = post(app, channel, &nonce, message).await;
+            let delivery = post(app, channel, &nonce, message).await;
+            if captured && let Ok(rendered) = delivery {
+                crate::telemetry::capture_reply(&app.db, &app.secrets, attempt.id, &rendered).await;
+            }
         }
     }
+}
+
+async fn capture_research_question(
+    app: &App,
+    attempt: i64,
+    requester: Requester,
+    input: &str,
+) -> bool {
+    let Requester::Discord {
+        channel: Some(key), ..
+    } = requester
+    else {
+        return false;
+    };
+    if input.trim().is_empty() || !app.config.captures_research(key) {
+        return false;
+    }
+    crate::telemetry::capture_question(&app.db, &app.secrets, attempt, input).await
 }
 
 async fn reply_access(

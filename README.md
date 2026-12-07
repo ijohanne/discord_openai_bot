@@ -166,9 +166,9 @@ A draft becomes a separate revision when saved. Test it with a sample mention in
 
 Discord follow-ups use up to three recent exchanges between the bot and the same user in the same DM, channel, or thread. The bot remembers delivered replies for 10 minutes after the last exchange, in memory only. Admin updates and restarts clear that context. A guild follow-up still needs a direct mention. Schedules and dashboard prompt tests start with an empty conversation. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state#manually-manage-conversation-state)
 
-The app persists Discord message IDs for deduplication, attempt status and timings, prompt version IDs, and API usage. It keeps mention text, preview input, MCP results, and answer text in memory only. API calls use `store: false`, and the bot sends accumulated tool context only within the current turn. On restart, interrupted attempts are recorded as failures. Those Discord message IDs stay claimed to avoid duplicate replies, including after an ambiguous delivery. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
+The app persists Discord message IDs for deduplication, attempt status and timings, prompt version IDs, and API usage. By default, mention text and answer text stay in memory. Preview input and MCP results stay in memory. API calls use `store: false`, and the bot sends accumulated tool context only within the current turn. On restart, interrupted attempts are recorded as failures. Those Discord message IDs stay claimed to avoid duplicate replies, including after an ambiguous delivery. [Responses API conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
 
-The `mcp_tool_calls` table records dispatched tool calls across Discord, reports, and previews. Each row links to an existing attempt and records the connection and tool names, request context, elapsed milliseconds, outcome, HTTP status, available protocol or recognized tool error codes, and whether the result was trimmed. The `selectors` column contains JSON with approved categorical values such as `family`, `range`, and `view`. Free-form inputs and result data stay in memory. An hourly job prunes records at 30 days. Database backups follow the host's backup retention.
+The `mcp_tool_calls` table records dispatched tool calls across Discord, reports, and previews. Each row links to an existing attempt and records the connection and tool names, request context, elapsed milliseconds, outcome, HTTP status, available protocol or recognized tool error codes, and whether the result was trimmed. The `selectors` column contains JSON with approved categorical values such as `family`, `range`, and `view`. Other tool arguments and tool results stay in memory. An hourly job prunes records at 30 days. Database backups follow the host's backup retention.
 
 Summarize observed calls with this query on either database backend.
 
@@ -178,6 +178,18 @@ FROM mcp_tool_calls
 GROUP BY connection, tool, selectors, status
 ORDER BY calls DESC;
 ```
+
+### Opt-in research capture
+
+Set `research_capture_channels` to an explicit list of guild and channel pairs to collect examples from direct bot mentions in those channels. Omit the list to keep text capture disabled. The channel must also permit replies. DMs, ambient conversation, scheduled posts, and previews are outside the capture scope.
+
+```toml
+[[research_capture_channels]]
+guild_id = "123456789012345678"
+channel_id = "234567890123456789"
+```
+
+The private `research_cases` table stores a redacted question and the delivered reply, including error messages. It joins to `attempts`, `mcp_tool_calls` ordered by ID, and `model_calls`, including for questions with no tool calls. The sanitizer removes configured credentials, common token forms, mentions, email-like strings, Discord IDs, and URLs. Review free text for other personal information before sharing or exporting examples. The same 30-day expiry applies to these records.
 
 ## First deployment check
 
