@@ -456,7 +456,7 @@ impl App {
                 .redact(&instructions_for(&prompt, requester, &membership.groups));
         let input = self.secrets.redact(input);
         if turn.is_some() {
-            instructions.push_str("\nWhen asked for a draft or preview, prepare the exact action using its prepare function or provider preview. Outbound send tools and final writes paired with a provider preview always produce a proposal for review. Run the provider preview first when available. Ask for missing information. The user confirms a displayed proposal by replying to its message. In a DM, the user can select a configured server with: server SERVER_ID their question.");
+            instructions.push_str("\nWhen asked for a draft or preview, prepare the exact action using its prepare function or provider preview. Outbound send tools and final writes paired with a provider preview always produce a proposal for review. Run the provider preview first when available. Ask for missing information. The user confirms a displayed proposal by replying to its message. In a DM, the user can type `servers` to list their server shortcuts, then start a question with `alias: their question`. The numeric `server SERVER_ID their question` form also works.");
         }
         let (mut history, mut pending_turn) = match (requester, turn) {
             (

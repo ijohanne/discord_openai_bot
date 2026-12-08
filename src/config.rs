@@ -29,6 +29,7 @@ pub struct Config {
     pub legacy_oauth_dir: Option<PathBuf>,
     pub model: String,
     pub discord_message_content: bool,
+    pub dm_server_aliases: BTreeMap<String, u64>,
     pub channels: Vec<Channel>,
     pub research_capture_channels: Vec<ResearchChannel>,
     pub limits: Limits,
@@ -46,6 +47,7 @@ impl Default for Config {
             legacy_oauth_dir: None,
             model: "gpt-6-luna".into(),
             discord_message_content: false,
+            dm_server_aliases: BTreeMap::new(),
             channels: Vec::new(),
             research_capture_channels: Vec::new(),
             limits: Limits::default(),
@@ -217,6 +219,19 @@ impl Config {
             || !(1..=16).contains(&limits.max_concurrent)
         {
             return Err("Request limits are outside their supported ranges");
+        }
+        let mut aliased_guilds = HashSet::new();
+        for (alias, guild) in &self.dm_server_aliases {
+            if !identifier(alias, 32)
+                || !alias.as_bytes()[0].is_ascii_lowercase()
+                || alias.bytes().any(|b| b.is_ascii_uppercase())
+                || *guild == 0
+                || !aliased_guilds.insert(guild)
+            {
+                return Err(
+                    "Use one distinct lowercase DM alias per server, starting with a letter",
+                );
+            }
         }
         let mut channels = HashSet::new();
         for channel in &self.channels {

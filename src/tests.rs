@@ -443,6 +443,132 @@ async fn discord_followups_get_the_delivered_exchange_only_in_the_same_conversat
 }
 
 #[tokio::test]
+async fn dm_shortcuts_verify_membership_and_bind_replies_to_one_server() {
+    let fixture = Arc::new(Fixture::default());
+    let url = serve(
+        Router::new()
+            .route("/guilds/{guild}/members/101", get(|| async {
+                Json(json!({"user":{"id":"101","username":"member"}}))
+            }))
+            .route("/guilds/1/members/102", get(|| async {
+                Json(json!({"user":{"id":"102","username":"member"}}))
+            }))
+            .route("/responses", post(|Json(body): Json<Value>| async move {
+                let prompt = body["instructions"].as_str().unwrap();
+                let text = if prompt.contains("Main clan instructions") { "Main answer" }
+                    else if prompt.contains("Seasonal clan instructions") { "Seasonal answer" }
+                    else { "General answer" };
+                Json(json!({"status":"completed","model":"gpt-6-luna","usage":{"input_tokens":2,"output_tokens":2},
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}))
+            }))
+            .route("/channels/{channel}/messages", post(|State(f): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                let id = body["nonce"].clone();
+                f.calls.lock().unwrap().push(body);
+                Json(json!({"id":id}))
+            }))
+            .with_state(fixture.clone())
+    ).await;
+    let db = Db::fixture().await;
+    db.save_group(None, "operators", true, &["101".into(), "102".into()])
+        .await
+        .unwrap();
+    db.save_server_profile(1, "Main clan instructions", &[])
+        .await
+        .unwrap();
+    db.save_server_profile(2, "Seasonal clan instructions", &[])
+        .await
+        .unwrap();
+    let config = Config {
+        dm_server_aliases: [("main".into(), 1), ("sk7".into(), 2)].into(),
+        ..Default::default()
+    };
+    let app = App::new(
+        config,
+        Secrets::fixture(&[
+            ("OPENAI_API_KEY", "test-openai"),
+            ("DISCORD_BOT_TOKEN", "test-discord"),
+        ]),
+        db,
+        "csrf".into(),
+    )
+    .unwrap();
+    let app = App::with_test_discord(
+        App::with_test_responses(app, format!("{url}/responses")),
+        url,
+    );
+    for (message, user, parent, input, expected) in [
+        (
+            800,
+            101,
+            None,
+            "servers",
+            "Start your question with a server name:\n`main: your question`\n`sk7: your question`",
+        ),
+        (
+            801,
+            102,
+            None,
+            "servers",
+            "Start your question with a server name:\n`main: your question`",
+        ),
+        (802, 101, None, "Main: who leads?", "**main**\nMain answer"),
+        (
+            803,
+            101,
+            None,
+            "sk7: who leads?",
+            "**sk7**\nSeasonal answer",
+        ),
+        (804, 101, Some(802), "and now?", "**main**\nMain answer"),
+        (
+            805,
+            101,
+            Some(802),
+            "sk7: confirm",
+            "Start a new DM message to ask about a different server or an expired reply.",
+        ),
+        (
+            806,
+            102,
+            None,
+            "sk7: who leads?",
+            "I couldn’t verify access to that server. Check your membership and DM `servers` for available names.",
+        ),
+        (
+            807,
+            101,
+            None,
+            "server 2 who leads?",
+            "**sk7**\nSeasonal answer",
+        ),
+        (808, 101, None, "who leads?", "General answer"),
+    ] {
+        let attempt = app.db.begin_reply(message).await.unwrap().unwrap();
+        crate::discord::process(
+            &app,
+            attempt,
+            None,
+            crate::conversation::DiscordTurn {
+                channel: 42,
+                message,
+                parent,
+                quote: None,
+            },
+            input.to_owned(),
+            Requester::Discord {
+                user_id: user,
+                channel: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            fixture.calls.lock().unwrap().last().unwrap()["content"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn records_usage_when_openai_runs_out_of_output_tokens() {
     let responses_url = serve(Router::new().route(
         "/responses",

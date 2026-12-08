@@ -216,6 +216,53 @@ fn explicit_input(content: &str, bot_id: u64) -> Option<String> {
     Some(input.trim().to_owned())
 }
 
+fn dm_selector<'a>(config: &Config, input: &'a str) -> Result<Option<(u64, &'a str)>> {
+    let (first, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if first.eq_ignore_ascii_case("server") {
+        let (name, question) = rest
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((rest.trim(), ""));
+        let guild = name
+            .parse::<u64>()
+            .ok()
+            .or_else(|| {
+                config
+                    .dm_server_aliases
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+            })
+            .ok_or(
+                "DM `servers` to see your shortcuts, or use `server SERVER_ID your question`.",
+            )?;
+        return Ok(Some((guild, question.trim())));
+    }
+    Ok(input.split_once(':').and_then(|(name, question)| {
+        config
+            .dm_server_aliases
+            .get(&name.trim().to_ascii_lowercase())
+            .map(|&guild| (guild, question.trim()))
+    }))
+}
+
+async fn dm_server_list(app: &App, user: u64) -> Result<String> {
+    let mut choices = Vec::new();
+    for (alias, &guild) in &app.config.dm_server_aliases {
+        if app.db.server_prompt(guild).await?.is_some()
+            && verify_dm_server(app, guild, user).await.is_ok()
+        {
+            choices.push(format!("`{alias}: your question`"));
+        }
+    }
+    if choices.is_empty() {
+        return Ok("I couldn’t find a server shortcut for your membership. You can also use `server SERVER_ID your question`.".into());
+    }
+    Ok(format!(
+        "Start your question with a server name:\n{}",
+        choices.join("\n")
+    ))
+}
+
 pub(crate) async fn process(
     app: &App,
     attempt: Attempt,
@@ -235,6 +282,7 @@ pub(crate) async fn process(
     let answer = async {
         let mut input = input.as_str();
         let mut requester = requester;
+        let mut server_label = None;
         if let Requester::Discord {
             user_id,
             channel: None,
@@ -243,25 +291,35 @@ pub(crate) async fn process(
             let mut selected = parent
                 .and_then(|id| app.conversations.referenced_scope(user_id, channel, id))
                 .flatten();
-            if let Some(command) = input.strip_prefix("server ") {
-                let (id, rest) = command
-                    .trim()
-                    .split_once(char::is_whitespace)
-                    .unwrap_or((command.trim(), ""));
-                let Ok(guild) = id.parse::<u64>() else {
-                    return Ok(Answer::text("Use `server SERVER_ID your question`."));
-                };
-                selected = Some(guild);
-                input = rest.trim();
+            if input.eq_ignore_ascii_case("servers") {
+                return Ok(Answer::text(dm_server_list(app, user_id).await?));
+            }
+            match dm_selector(&app.config, input) {
+                Ok(Some((guild, rest))) => {
+                    if parent.is_some() && selected != Some(guild) {
+                        return Ok(Answer::text(
+                            "Start a new DM message to ask about a different server or an expired reply.",
+                        ));
+                    }
+                    selected = Some(guild);
+                    input = rest;
+                }
+                Ok(None) => {}
+                Err(hint) => return Ok(Answer::text(hint)),
             }
             if let Some(guild) = selected {
                 if app.db.server_prompt(guild).await?.is_none()
                     || verify_dm_server(app, guild, user_id).await.is_err()
                 {
                     return Ok(Answer::text(
-                        "I couldn’t verify access to that server. Check the server ID and your membership.",
+                        "I couldn’t verify access to that server. Check your membership and DM `servers` for available names.",
                     ));
                 }
+                server_label = app
+                    .config
+                    .dm_server_aliases
+                    .iter()
+                    .find_map(|(alias, &id)| (id == guild).then_some(alias));
                 requester = Requester::ServerDm {
                     user_id,
                     guild,
@@ -270,12 +328,17 @@ pub(crate) async fn process(
             }
         }
         if input.is_empty() {
+            if let Some(alias) = server_label {
+                return Ok(Answer::text(format!(
+                    "Send `{alias}: your question` to start."
+                )));
+            }
             return Ok(Answer {
                 text: "What would you like to ask?".to_owned(),
                 pending_turn: None,
             });
         }
-        match if parent.is_some() {
+        let mut answer = match if parent.is_some() {
             Ok(None)
         } else {
             report_reply(app, &attempt, input, requester).await
@@ -286,7 +349,11 @@ pub(crate) async fn process(
             }),
             Ok(None) => app.answer_discord(&attempt, input, requester, turn).await,
             Err(reason) => Err(reason),
+        }?;
+        if let Some(alias) = server_label {
+            answer.text = format!("**{alias}**\n{}", answer.text);
         }
+        Ok(answer)
     };
     tokio::pin!(answer);
     let answer = tokio::select! {
