@@ -87,7 +87,7 @@
 </header>
 <div class="prompt-layout delivery-layout">
   <section class="panel" id="channel-settings" aria-labelledby="channel-heading">
-    <header class="panel-head"><div><h2 id="channel-heading">Channels</h2><p>Mention replies can be enabled or disabled for each channel.</p></div></header>
+    <header class="panel-head"><div><h2 id="channel-heading">Channels</h2><p>Enable mentions and conversation replies per channel. Configure tools and instructions per server.</p></div></header>
     {% for channel in channels %}
     <article class="connection">
       <div class="connection-head">
@@ -117,6 +117,27 @@
       {% endif %}
     </article>
     {% endfor %}
+    {% for server in servers %}
+    <details class="connection" id="server-{{ server.guild }}">
+      <summary>Server settings · {{ server.guild }}</summary>
+      <p>{{ server.channels }}</p>
+      <form class="form-section group-edit" method="post" action="/servers#server-{{ server.guild }}">
+        <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
+        <input type="hidden" name="guild" value="{{ server.guild }}">
+        <label for="instructions-{{ server.guild }}">Additional server instructions</label>
+        <textarea id="instructions-{{ server.guild }}" name="prompt" rows="4" maxlength="12000" aria-describedby="hint-{{ server.guild }}">{{ server.prompt }}</textarea>
+        <small id="hint-{{ server.guild }}">Added to the shared system prompt for this server.</small>
+        <fieldset class="server-connections"><legend>MCP connections</legend>
+          {% for (name, enabled) in server.connections %}
+          <label class="check"><input type="checkbox" name="connection.{{ name }}" value="1" {% if enabled %}checked{% endif %}> {{ name }}</label>
+          {% endfor %}
+          {% if server.connections.is_empty() %}<p><a href="/mcp">Add an MCP connection</a> to assign it here.</p>{% endif %}
+        </fieldset>
+        <small>Once you save server settings, each server can use only its assigned connections. Tool grants still apply.</small>
+        <button type="submit">Save server settings</button>
+      </form>
+    </details>
+    {% endfor %}
     <details class="connection delivery-add" {% if channels.is_empty() %}open{% endif %}>
       <summary>Add a channel</summary>
       <form class="form-section group-edit" method="post" action="/channels" data-channel-picker hidden>
@@ -127,7 +148,7 @@
         <div class="discord-select"><select id="pick-channel" name="channel" required disabled></select></div>
         <p class="picker-status" role="status" data-picker-status></p>
         <button type="button" data-picker-retry hidden>Retry Discord lookup</button>
-        <label class="check"><input type="checkbox" name="replies" value="1" checked> Reply when directly mentioned</label>
+        <label class="check"><input type="checkbox" name="replies" value="1" checked> Answer mentions and replies</label>
         <button class="primary" name="action" value="add_from_discord" disabled>Add channel</button>
       </form>
       <details class="manual-picker">
@@ -140,7 +161,7 @@
           <input id="guild-id" name="guild" inputmode="numeric" pattern="[0-9]+" maxlength="20" required>
           <label for="channel-id">Discord channel ID</label>
           <input id="channel-id" name="channel" inputmode="numeric" pattern="[0-9]+" maxlength="20" required>
-          <label class="check"><input type="checkbox" name="replies" value="1" checked> Reply when directly mentioned</label>
+          <label class="check"><input type="checkbox" name="replies" value="1" checked> Answer mentions and replies</label>
           <button name="action" value="add">Add channel by ID</button>
         </form>
       </details>

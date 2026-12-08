@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use askama::Template;
 use axum::{Form, extract::State, http::StatusCode, response::Response};
@@ -26,12 +29,72 @@ const MAX_SCHEDULE_PROMPT_BYTES: usize = 12_000;
 struct DeliveryPage<'a> {
     chrome: Chrome<'a>,
     channels: Vec<ChannelView>,
+    servers: Vec<ServerView>,
     schedules: Vec<ScheduleView>,
     reports: Vec<ReportEditor>,
     new_report: ReportEditor,
     repeats: &'static [(u8, &'static str)],
     max_schedule_prompt: usize,
     new_schedule: ScheduleEditor,
+}
+
+struct ServerView {
+    guild: u64,
+    channels: String,
+    prompt: String,
+    connections: Vec<(String, bool)>,
+}
+#[derive(Deserialize)]
+pub(super) struct ServerForm {
+    csrf: String,
+    guild: u64,
+    prompt: String,
+    #[serde(flatten)]
+    selections: BTreeMap<String, String>,
+}
+
+pub(super) async fn server_action(
+    State(app): State<Arc<App>>,
+    Form(form): Form<ServerForm>,
+) -> Response {
+    if !csrf(&app, &form.csrf) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "The form expired. Reload the page and try again.",
+        );
+    }
+    let result = async {
+        if form.prompt.len() > MAX_SCHEDULE_PROMPT_BYTES
+            || app.secrets.redact(&form.prompt) != form.prompt
+        {
+            return Err("Use server instructions of up to 12,000 bytes without credentials.");
+        }
+        if !app
+            .db
+            .managed_channels(&app.config)
+            .await?
+            .iter()
+            .any(|c| c.key.guild == form.guild)
+        {
+            return Err("Add a channel for this server first.");
+        }
+        let connections = form
+            .selections
+            .iter()
+            .map(|(key, value)| {
+                key.strip_prefix("connection.")
+                    .filter(|_| value.as_str() == "1")
+                    .map(str::to_owned)
+                    .ok_or("Invalid connection selection.")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        app.db
+            .save_server_profile(form.guild, form.prompt.trim(), &connections)
+            .await?;
+        Ok(Some("Server settings saved."))
+    }
+    .await;
+    show(&app, result, None, None).await
 }
 
 struct ChannelView {
@@ -489,6 +552,37 @@ async fn show(
         Ok(rows) => rows.into_iter().map(ChannelView::from).collect(),
         Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     };
+    let server_views = async {
+        let names = app.db.connections().await?;
+        let mut views = Vec::new();
+        for guild in channels.iter().map(|c| c.guild).collect::<BTreeSet<_>>() {
+            let profile = app.db.server_prompt(guild).await?;
+            let enabled = app
+                .db
+                .available_connections(&app.config, Some(guild))
+                .await?;
+            views.push(ServerView {
+                guild,
+                channels: channels
+                    .iter()
+                    .filter(|c| c.guild == guild)
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                prompt: profile.map(|p| app.secrets.redact(&p)).unwrap_or_default(),
+                connections: names
+                    .iter()
+                    .map(|(name, _)| (name.clone(), enabled.contains(name)))
+                    .collect(),
+            });
+        }
+        Ok(views)
+    }
+    .await;
+    let servers = match server_views {
+        Ok(views) => views,
+        Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    };
     let schedules = match app.db.schedules().await {
         Ok(rows) => rows
             .into_iter()
@@ -597,6 +691,7 @@ async fn show(
     render(DeliveryPage {
         chrome,
         channels,
+        servers,
         schedules,
         reports,
         new_report: ReportEditor {

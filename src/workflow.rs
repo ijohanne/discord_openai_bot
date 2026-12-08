@@ -17,6 +17,7 @@ use crate::{
         Config, Endpoint, Result, Secrets, ToolPolicy, endpoint_url_allowed, model_identifier,
         production,
     },
+    confirmation::{self, Preview, Proposal},
     conversation::{Conversations, DiscordTurn, PendingTurn, Scope},
     db::{Attempt, Db, Selection, Usage},
     discord::Gateway,
@@ -52,6 +53,15 @@ pub struct Answer {
     pub pending_turn: Option<PendingTurn>,
 }
 
+impl Answer {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            pending_turn: None,
+        }
+    }
+}
+
 struct Binding {
     alias: String,
     connection: String,
@@ -62,6 +72,18 @@ struct Binding {
     read_only: bool,
     policy: ToolPolicy,
     spec: Value,
+}
+
+impl Binding {
+    fn requires_review(&self) -> bool {
+        confirmation::requires_review(&self.tool)
+    }
+}
+
+fn asks_for_preview(input: &str) -> bool {
+    input
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| word.eq_ignore_ascii_case("preview") || word.eq_ignore_ascii_case("draft"))
 }
 
 pub struct ReportTools {
@@ -274,7 +296,7 @@ impl App {
         attempt: &Attempt,
         input: &str,
         requester: Requester,
-        turn: DiscordTurn,
+        turn: DiscordTurn<'_>,
     ) -> Result<Answer> {
         self.answer_request(attempt, input, requester, Some(turn))
             .await
@@ -359,14 +381,25 @@ impl App {
         attempt: &Attempt,
         input: &str,
         requester: Requester,
-        turn: Option<DiscordTurn>,
+        turn: Option<DiscordTurn<'_>>,
     ) -> Result<Answer> {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(self.config.limits.timeout_seconds),
             self.run(attempt, input, requester, turn),
         )
         .await
-        .map_err(|_| REPLY_TIMED_OUT)?
+        {
+            Ok(answer) => answer,
+            Err(_)
+                if turn.is_some_and(|t| t.parent.is_some())
+                    && confirmation::approval(input).is_some() =>
+            {
+                Ok(Answer::text(
+                    "I couldn’t verify the submission before timeout. Check the provider receipt before trying again. For a keyed action, reply `retry` to its original preview.",
+                ))
+            }
+            Err(_) => Err(REPLY_TIMED_OUT),
+        }
     }
 
     async fn run(
@@ -374,25 +407,70 @@ impl App {
         attempt: &Attempt,
         input: &str,
         requester: Requester,
-        turn: Option<DiscordTurn>,
+        turn: Option<DiscordTurn<'_>>,
     ) -> Result<Answer> {
-        let turn = turn.map(|turn| (turn, self.conversations.revision()));
+        let quote = turn.and_then(|t| t.quote).map(|q| self.secrets.redact(q));
+        let turn = turn.map(|turn| {
+            (
+                DiscordTurn {
+                    quote: quote.as_deref(),
+                    ..turn
+                },
+                self.conversations.revision(),
+            )
+        });
         let membership = self.db.membership(requester).await?;
         if requester.direct() && !membership.can_dm {
             return Err("Direct message access was revoked");
         }
         let (mut catalogs, bindings) = self.bindings(requester, None).await?;
-        let specs: Vec<&Value> = bindings.iter().map(|binding| &binding.spec).collect();
-        let instructions = self.secrets.redact(&instructions_for(
-            &attempt.prompt.body,
-            requester,
-            &membership.groups,
-        ));
+        let mut specs: Vec<Value> = bindings
+            .iter()
+            .map(|binding| binding.spec.clone())
+            .collect();
+        if turn.is_some() {
+            for binding in bindings.iter().filter(|b| {
+                !b.read_only
+                    && !b.requires_review()
+                    && confirmation::paired_write(&b.tool).is_none()
+            }) {
+                let mut spec = binding.spec.clone();
+                spec["name"] = json!(format!("prepare_{}", binding.alias));
+                spec["description"] = json!(format!(
+                    "Prepare for review only. {}",
+                    binding.spec["description"].as_str().unwrap_or_default()
+                ));
+                specs.push(spec);
+            }
+        }
+        let mut prompt = attempt.prompt.body.clone();
+        if let Some(guild) = requester.guild()
+            && let Some(profile) = self.db.server_prompt(guild).await?
+            && !profile.is_empty()
+        {
+            prompt.push_str("\n\nServer instructions:\n");
+            prompt.push_str(&profile);
+        }
+        let mut instructions =
+            self.secrets
+                .redact(&instructions_for(&prompt, requester, &membership.groups));
         let input = self.secrets.redact(input);
-        let (mut history, pending_turn) = match (requester, turn) {
-            (Requester::Discord { user_id, .. }, Some((turn, revision))) => {
+        if turn.is_some() {
+            instructions.push_str("\nWhen asked for a draft or preview, prepare the exact action using its prepare function or provider preview. Outbound send tools and final writes paired with a provider preview always produce a proposal for review. Run the provider preview first when available. Ask for missing information. The user confirms a displayed proposal by replying to its message. In a DM, the user can select a configured server with: server SERVER_ID their question.");
+        }
+        let (mut history, mut pending_turn) = match (requester, turn) {
+            (
+                Requester::Discord { user_id, .. }
+                | Requester::ServerDm {
+                    user_id,
+                    report: false,
+                    ..
+                },
+                Some((turn, revision)),
+            ) => {
                 let scope = Scope {
                     revision,
+                    guild: requester.guild(),
                     prompt_version: attempt.prompt.id,
                     groups: membership.groups.clone(),
                     tools: bindings
@@ -411,9 +489,43 @@ impl App {
             }
             _ => (Vec::new(), None),
         };
+        let proposal = turn.and_then(|(turn, _)| turn.parent).and_then(|id| {
+            pending_turn
+                .as_ref()
+                .and_then(|p| self.conversations.proposal(p, id))
+        });
+        if let (Some(approval), Some(proposal)) = (confirmation::approval(&input), proposal) {
+            let text = self
+                .submit_proposal(
+                    &proposal,
+                    approval,
+                    requester,
+                    attempt.id,
+                    &bindings,
+                    &mut catalogs,
+                )
+                .await;
+            return Ok(Answer { text, pending_turn });
+        }
+        if turn.is_some()
+            && confirmation::approval(&input).is_some()
+            && (input.to_lowercase() != "yes"
+                || history.is_empty()
+                || turn
+                    .and_then(|(t, _)| t.quote)
+                    .is_some_and(|q| q.contains(confirmation::CONFIRM_HINT)))
+        {
+            return Ok(Answer::text(confirmation::UNAVAILABLE));
+        }
+        if turn.is_some_and(|(turn, _)| turn.parent.is_some()) && history.is_empty() {
+            return Ok(Answer::text(
+                "I don’t have an active conversation for that message. Start a new request with the details you want me to use.",
+            ));
+        }
         history.push(json!({"role": "user", "content": input}));
         let mut remaining = self.config.limits.max_tool_calls;
         let mut failed_lookups = BTreeSet::new();
+        let mut preview: Option<Preview> = None;
         loop {
             let tools = if remaining > 0 { specs.as_slice() } else { &[] };
             let body = json!({
@@ -469,12 +581,83 @@ impl App {
                     .as_str()
                     .ok_or("OpenAI omitted a tool call ID")?;
                 let name = call["name"].as_str().ok_or("OpenAI omitted a tool name")?;
+                if !tools.iter().any(|spec| spec["name"] == name) {
+                    return Err("OpenAI requested a tool outside the allowlist");
+                }
+                let prepare = turn.is_some() && name.starts_with("prepare_");
+                let binding_name = if prepare {
+                    name.trim_start_matches("prepare_")
+                } else {
+                    name
+                };
+                let (binding, args) = parse_call(call, binding_name, &bindings)?;
+                let target = confirmation::paired_write(&binding.tool);
+                if let Some(pending) = pending_turn.as_mut()
+                    && !binding.read_only
+                    && target.is_none()
+                    && (binding.requires_review()
+                        || prepare
+                        || turn.is_some_and(|(t, _)| t.parent.is_some())
+                        || asks_for_preview(&input))
+                {
+                    if calls.len() != 1 {
+                        return Err("Prepare one action per preview");
+                    }
+                    let prior = preview
+                        .as_ref()
+                        .filter(|p| p.target == binding.tool && p.connection == binding.connection);
+                    if confirmation::needs_preview(&binding.tool) && prior.is_none() {
+                        return Ok(Answer::text(
+                            "I need a fresh provider preview for this action. Request the preview with the details to submit.",
+                        ));
+                    }
+                    let action = self.prepare(binding, &catalogs, args, prior)?;
+                    let text = action.review(prior.map(|p| &p.result));
+                    pending.proposal = Some(Arc::new(action));
+                    return Ok(Answer { text, pending_turn });
+                }
                 let output = match self
-                    .execute(call, &bindings, &mut catalogs, requester, attempt.id)
+                    .execute_binding(
+                        binding,
+                        &mut catalogs,
+                        requester,
+                        args.clone(),
+                        self.config.limits.max_tool_result_bytes,
+                        attempt.id,
+                    )
                     .await?
                 {
                     ToolOutput::Data(data) => {
                         failed_lookups.remove(name);
+                        if let (Some(target), Some(pending)) = (target, pending_turn.as_mut())
+                            && let Some(write) = bindings.iter().find(|b| {
+                                b.connection == binding.connection
+                                    && b.tool == target
+                                    && !b.read_only
+                            })
+                        {
+                            let Ok(result) = serde_json::from_str::<Value>(&data) else {
+                                return Ok(Answer::text(
+                                    "The provider preview exceeded the review limit. Narrow the request and preview it again.",
+                                ));
+                            };
+                            let mut args = args.clone();
+                            args.extend(binding.policy.fixed_arguments.clone());
+                            let reviewed = Preview {
+                                connection: binding.connection.clone(),
+                                target,
+                                args,
+                                result,
+                            };
+                            if let Ok(action) =
+                                self.prepare(write, &catalogs, Map::new(), Some(&reviewed))
+                            {
+                                let text = action.review(Some(&reviewed.result));
+                                pending.proposal = Some(Arc::new(action));
+                                return Ok(Answer { text, pending_turn });
+                            }
+                            preview = Some(reviewed);
+                        }
                         data
                     }
                     ToolOutput::ReadError(error) => {
@@ -501,7 +684,11 @@ impl App {
         if self.config.limits.max_tool_calls == 0 {
             return Ok((catalogs, bindings));
         }
-        for (name, _) in self.db.connections().await? {
+        for name in self
+            .db
+            .available_connections(&self.config, requester.guild())
+            .await?
+        {
             if only_connection.is_some_and(|connection| connection != name) {
                 continue;
             }
@@ -554,35 +741,136 @@ impl App {
         Ok((catalogs, bindings))
     }
 
-    async fn execute(
+    async fn submit_proposal(
         &self,
-        call: &Value,
-        bindings: &[Binding],
-        catalogs: &mut [Catalog],
+        proposal: &Proposal,
+        approval: confirmation::Approval,
         requester: Requester,
         attempt: i64,
-    ) -> Result<ToolOutput> {
-        let binding = bindings
-            .iter()
-            .find(|binding| call["name"] == binding.alias)
-            .ok_or("OpenAI requested a tool outside the allowlist")?;
-        let args = call["arguments"]
-            .as_str()
-            .ok_or("OpenAI provided invalid tool arguments")?;
-        if args.len() > 8192 {
-            return Err("OpenAI tool arguments exceeded the size limit");
+        bindings: &[Binding],
+        catalogs: &mut [Catalog],
+    ) -> String {
+        let Some(binding) = bindings.iter().find(|b| {
+            b.connection == proposal.connection
+                && b.endpoint == proposal.endpoint
+                && b.dashboard_id == proposal.dashboard_id
+                && b.tool == proposal.tool
+                && !b.read_only
+        }) else {
+            return "Access to that action changed. Request a fresh preview.".into();
+        };
+        let catalog = &catalogs[binding.catalog];
+        let Some(tool) = catalog.tools.iter().find(|t| t.name == binding.tool) else {
+            return "The tool changed. Request a fresh preview.".into();
+        };
+        if catalog
+            .checked_arguments(tool, &binding.policy, proposal.args.clone(), &self.secrets)
+            .as_ref()
+            != Ok(&proposal.args)
+            || tool.input_schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|key| !proposal.args.contains_key(key))
+        {
+            return "The tool arguments changed. Request a fresh preview.".into();
         }
-        let args =
-            serde_json::from_str(args).map_err(|_| "OpenAI provided invalid tool arguments")?;
-        self.execute_binding(
-            binding,
-            catalogs,
-            requester,
+        let claim = match proposal.claim(approval) {
+            Ok(claim) => claim,
+            Err(reason) => return reason.into(),
+        };
+        match self
+            .execute_binding(
+                binding,
+                catalogs,
+                requester,
+                proposal.args.clone(),
+                self.config.limits.max_tool_result_bytes,
+                attempt,
+            )
+            .await
+        {
+            Ok(ToolOutput::Data(data)) => {
+                claim.complete();
+                format!(
+                    "Submitted `{}` on `{}`.\n{}",
+                    binding.tool, binding.connection, data
+                )
+            }
+            _ => proposal.uncertain().into(),
+        }
+    }
+
+    fn prepare(
+        &self,
+        binding: &Binding,
+        catalogs: &[Catalog],
+        args: Map<String, Value>,
+        preview: Option<&Preview>,
+    ) -> Result<Proposal> {
+        let catalog = &catalogs[binding.catalog];
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == binding.tool)
+            .ok_or("The tool is unavailable")?;
+        let schema = &tool.input_schema;
+        let mut args = if let Some(preview) = preview {
+            preview.arguments(schema, args)?
+        } else {
+            args
+        };
+        // Generate the key once. Every retry of this Discord preview uses the same payload.
+        for key in ["idempotency_key", "action_id"] {
+            if schema["properties"].get(key).is_some()
+                && !preview.is_some_and(|p| p.args.contains_key(key))
+            {
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|_| "Could not generate a request key")?;
+                bytes[6] = (bytes[6] & 15) | 64;
+                bytes[8] = (bytes[8] & 63) | 128;
+                let id = u128::from_be_bytes(bytes);
+                args.insert(
+                    key.into(),
+                    json!(format!(
+                        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                        id >> 96,
+                        (id >> 80) & 65535,
+                        (id >> 64) & 65535,
+                        (id >> 48) & 65535,
+                        id & 0xffffffffffff
+                    )),
+                );
+            }
+        }
+        args.remove("_meta");
+        if preview.is_some()
+            && binding
+                .policy
+                .fixed_arguments
+                .iter()
+                .any(|(key, value)| args.get(key).is_some_and(|reviewed| reviewed != value))
+        {
+            return Err("The write policy conflicts with the provider preview");
+        }
+        let args = catalog.checked_arguments(tool, &binding.policy, args, &self.secrets)?;
+        if schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|key| !args.contains_key(key))
+        {
+            return Err("The proposed action is missing required arguments");
+        }
+        Ok(Proposal::new(
+            binding.connection.clone(),
+            binding.endpoint.clone(),
+            binding.dashboard_id.clone(),
+            binding.tool.clone(),
             args,
-            self.config.limits.max_tool_result_bytes,
-            attempt,
-        )
-        .await
+        ))
     }
 
     async fn execute_binding(
@@ -609,12 +897,23 @@ impl App {
             } if !self.db.replies_enabled(&self.config, key).await? => {
                 return Err("Replies were disabled for this channel");
             }
-            Requester::Scheduled { channel, .. }
+            Requester::Scheduled { channel, .. } | Requester::ChannelPreview { channel }
                 if !self.db.channel_exists(&self.config, channel).await? =>
             {
                 return Err("The scheduled target channel was removed");
             }
             _ => {}
+        }
+        if !self
+            .db
+            .available_connections(&self.config, requester.guild())
+            .await?
+            .contains(&binding.connection)
+        {
+            return Err("The MCP connection is unavailable for this server");
+        }
+        if let Requester::ServerDm { user_id, guild, .. } = requester {
+            crate::discord::verify_dm_server(self, guild, user_id).await?;
         }
         let selection = self
             .db
@@ -694,10 +993,32 @@ impl App {
     }
 }
 
+fn parse_call<'a>(
+    call: &Value,
+    name: &str,
+    bindings: &'a [Binding],
+) -> Result<(&'a Binding, Map<String, Value>)> {
+    let binding = bindings
+        .iter()
+        .find(|binding| name == binding.alias)
+        .ok_or("OpenAI requested a tool outside the allowlist")?;
+    let args = call["arguments"]
+        .as_str()
+        .ok_or("OpenAI provided invalid tool arguments")?;
+    if args.len() > 8192 {
+        return Err("OpenAI tool arguments exceeded the size limit");
+    }
+    let args = serde_json::from_str(args).map_err(|_| "OpenAI provided invalid tool arguments")?;
+    Ok((binding, args))
+}
+
 fn instructions_for(prompt: &str, requester: Requester, groups: &[String]) -> String {
     let groups = serde_json::to_string(groups).expect("strings serialize to JSON");
     let prompt = prompt.replace("{{discord_groups}}", &groups);
     let context = match requester {
+        Requester::ServerDm { report: false, .. } => "direct message for a verified server",
+        Requester::ServerDm { report: true, .. } => "read-only report in a direct message",
+        Requester::ChannelPreview { .. } => "channel prompt test with no Discord identity",
         Requester::Preview => "prompt test with no Discord identity",
         Requester::Scheduled { .. } => "scheduled channel update with no Discord identity",
         Requester::Discord { channel: None, .. } => "direct message",

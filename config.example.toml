@@ -4,6 +4,8 @@ database = "discord-ai.sqlite"
 # database_backend = "postgres" # Read the connection URL from the DATABASE_URL credential.
 # legacy_oauth_dir = "discord-ai.oauth" # Optional location of old OAuth files to import.
 model = "gpt-6-luna"
+# Enable Message Content Intent in the Discord Developer Portal before setting this to true.
+discord_message_content = false
 
 # Optional initial channels. The dashboard can add channels and toggle replies.
 [[channels]]

@@ -63,6 +63,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/channels",
             get(delivery::page).post(delivery::channel_action),
         )
+        .route("/servers", axum::routing::post(delivery::server_action))
         .route("/schedules", axum::routing::post(delivery::schedule_action))
         .route("/reports", axum::routing::post(delivery::report_action))
         .route(
@@ -1015,6 +1016,7 @@ async fn show_groups(app: &App, notice: Option<&str>, problem: Option<&str>) -> 
 struct PromptPage<'a> {
     chrome: Chrome<'a>,
     prompts: Prompts,
+    channels: Vec<crate::channels::ManagedChannel>,
     editor: String,
     editor_version: i64,
     preview: Option<String>,
@@ -1026,6 +1028,7 @@ struct PromptForm {
     action: String,
     version: i64,
     active: Option<i64>,
+    target: Option<String>,
     body: Option<String>,
     input: Option<String>,
 }
@@ -1109,6 +1112,27 @@ async fn test_prompt(app: &App, form: PromptForm) -> Response {
     let Ok(_permit) = app.slots.try_acquire() else {
         return show_prompts(app, None, Some("The bot is busy. Try again shortly."), None).await;
     };
+    let requester = if let Some(target) = form.target.as_deref().filter(|s| !s.is_empty()) {
+        let key = target
+            .split_once(':')
+            .and_then(|(g, c)| crate::channels::ChannelKey::from_ids(g, c));
+        match key {
+            Some(channel) if app.db.channel_exists(&app.config, channel).await == Ok(true) => {
+                Requester::ChannelPreview { channel }
+            }
+            _ => {
+                return show_prompts(
+                    app,
+                    None,
+                    Some("Select a saved channel to test its server settings."),
+                    None,
+                )
+                .await;
+            }
+        }
+    } else {
+        Requester::Preview
+    };
     let attempt = match app.db.begin_preview(form.version).await {
         Ok(Some(attempt)) => attempt,
         Ok(None) => {
@@ -1122,7 +1146,7 @@ async fn test_prompt(app: &App, form: PromptForm) -> Response {
         }
         Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
     };
-    let answer = app.answer(&attempt, input, Requester::Preview).await;
+    let answer = app.answer(&attempt, input, requester).await;
     finish(app, attempt.id, answer.as_ref().err().copied()).await;
     match answer {
         Ok(text) => {
@@ -1158,7 +1182,12 @@ async fn show_prompts(
     let mut chrome = Chrome::new(app, "System prompt");
     chrome.notice = notice;
     chrome.problem = problem;
+    let channels = match app.db.managed_channels(&app.config).await {
+        Ok(rows) => rows,
+        Err(reason) => return error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    };
     render(PromptPage {
+        channels,
         chrome,
         prompts,
         editor,

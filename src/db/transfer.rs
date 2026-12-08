@@ -32,6 +32,8 @@ const TABLES: &[(&str, &str, bool)] = &[
         false,
     ),
     ("connections", "name,endpoint", false),
+    ("server_profiles", "guild_id,prompt", false),
+    ("server_connections", "guild_id,connection", false),
     ("allowed_tools", "connection,tool", false),
     (
         "dashboard_connections",
@@ -254,6 +256,10 @@ mod tests {
                 .await
                 .unwrap()
         );
+        source
+            .save_server_profile(100, "Local instructions", &["reporting".into()])
+            .await
+            .unwrap();
         let ciphertext = [1_u8, 205, 17, 0, 248];
         query("INSERT INTO oauth_credentials(connection_id,ciphertext) VALUES ($1,$2)")
             .bind(&connection.id)
@@ -267,6 +273,24 @@ mod tests {
 
         let destination = Db::fixture().await;
         destination.import_sqlite(&path).await.unwrap();
+        assert_eq!(
+            destination.server_prompt(100).await.unwrap().as_deref(),
+            Some("Local instructions")
+        );
+        assert!(
+            destination
+                .available_connections(&Config::default(), Some(100))
+                .await
+                .unwrap()
+                .contains("reporting")
+        );
+        assert!(
+            destination
+                .available_connections(&Config::default(), Some(200))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             destination.prompts().await.unwrap().active.body,
             "Imported prompt"

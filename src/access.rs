@@ -13,6 +13,9 @@ use crate::{
 pub enum Requester {
     #[default]
     Preview,
+    ChannelPreview {
+        channel: ChannelKey,
+    },
     Scheduled {
         channel: ChannelKey,
         slot: DateTime<Utc>,
@@ -21,6 +24,11 @@ pub enum Requester {
     Discord {
         user_id: u64,
         channel: Option<ChannelKey>,
+    },
+    ServerDm {
+        user_id: u64,
+        guild: u64,
+        report: bool,
     },
     Report {
         user_id: u64,
@@ -31,29 +39,41 @@ pub enum Requester {
 impl Requester {
     pub fn user_id(self) -> Option<String> {
         match self {
-            Self::Preview | Self::Scheduled { .. } => None,
-            Self::Discord { user_id, .. } | Self::Report { user_id, .. } => {
-                Some(user_id.to_string())
-            }
+            Self::Preview | Self::ChannelPreview { .. } | Self::Scheduled { .. } => None,
+            Self::ServerDm { user_id, .. }
+            | Self::Discord { user_id, .. }
+            | Self::Report { user_id, .. } => Some(user_id.to_string()),
         }
     }
 
     pub fn direct(self) -> bool {
         matches!(
             self,
-            Self::Discord { channel: None, .. } | Self::Report { channel: None, .. }
+            Self::ServerDm { .. }
+                | Self::Discord { channel: None, .. }
+                | Self::Report { channel: None, .. }
         )
     }
 
     pub fn report(self) -> bool {
-        matches!(self, Self::Report { .. })
+        matches!(
+            self,
+            Self::Report { .. } | Self::ServerDm { report: true, .. }
+        )
+    }
+
+    pub fn guild(self) -> Option<u64> {
+        match self {
+            Self::ServerDm { guild, .. } => Some(guild),
+            _ => self.channel().map(|key| key.guild),
+        }
     }
 
     pub fn channel(self) -> Option<ChannelKey> {
         match self {
-            Self::Scheduled { channel, .. } => Some(channel),
+            Self::Scheduled { channel, .. } | Self::ChannelPreview { channel } => Some(channel),
             Self::Discord { channel, .. } | Self::Report { channel, .. } => channel,
-            Self::Preview => None,
+            Self::Preview | Self::ServerDm { .. } => None,
         }
     }
 }

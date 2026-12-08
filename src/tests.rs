@@ -361,8 +361,9 @@ async fn discord_followups_get_the_delivered_exchange_only_in_the_same_conversat
                 "/channels/{channel}/messages",
                 post(
                     |State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                        let id = body["nonce"].clone();
                         fixture.calls.lock().unwrap().push(body);
-                        StatusCode::OK
+                        Json(json!({"id":id}))
                     },
                 ),
             )
@@ -402,8 +403,13 @@ async fn discord_followups_get_the_delivered_exchange_only_in_the_same_conversat
         crate::discord::process(
             &app,
             attempt,
-            (None, channel),
-            message,
+            None,
+            crate::conversation::DiscordTurn {
+                channel,
+                message,
+                parent: None,
+                quote: None,
+            },
             input.to_owned(),
             Requester::Discord {
                 user_id: user,
@@ -497,7 +503,7 @@ async fn lua_reports_preview_publish_run_and_rollback_without_model_usage() {
                         let posts = Arc::clone(&posts);
                         async move {
                             posts.lock().unwrap().push(body);
-                            StatusCode::CREATED
+                            Json(json!({"id":"1234"}))
                         }
                     }
                 }),
@@ -643,7 +649,20 @@ async fn lua_reports_preview_publish_run_and_rollback_without_model_usage() {
         channel: None,
     };
     let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
-    crate::discord::process(&app, attempt, (None, 2), 500, "report calendar".into(), dm).await;
+    crate::discord::process(
+        &app,
+        attempt,
+        None,
+        crate::conversation::DiscordTurn {
+            channel: 2,
+            message: 500,
+            parent: None,
+            quote: None,
+        },
+        "report calendar".into(),
+        dm,
+    )
+    .await;
     assert!(
         posts.lock().unwrap()[0]["content"]
             .as_str()
@@ -772,7 +791,7 @@ async fn report_dm_refreshes_typing_and_delivers_large_openai_responses() {
                         let messages = Arc::clone(&messages);
                         async move {
                             messages.lock().unwrap().push(body);
-                            StatusCode::CREATED
+                            Json(json!({"id":"1234"}))
                         }
                     }
                 }),
@@ -841,8 +860,13 @@ async fn report_dm_refreshes_typing_and_delivers_large_openai_responses() {
         crate::discord::process(
             &app,
             attempt,
-            (None, 2),
-            500,
+            None,
+            crate::conversation::DiscordTurn {
+                channel: 2,
+                message: 500,
+                parent: None,
+                quote: None,
+            },
             "Report weekly".into(),
             requester,
         ),
@@ -877,7 +901,7 @@ async fn markdown_rankings_are_rendered_before_ordered_discord_delivery() {
                 post(
                     |State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
                         fixture.requests.lock().unwrap().push(body);
-                        StatusCode::OK
+                        Json(json!({"id":"1234"}))
                     },
                 ),
             )
@@ -1044,7 +1068,7 @@ async fn research_cases_capture_only_opted_in_requests_and_delivered_replies() {
             )
             .route(
                 "/channels/{channel}/messages",
-                post(|| async { StatusCode::CREATED }),
+                post(|| async { Json(json!({"id":"1234"})) }),
             ),
     )
     .await;
@@ -1102,8 +1126,13 @@ async fn research_cases_capture_only_opted_in_requests_and_delivered_replies() {
         crate::discord::process(
             &app,
             attempt,
-            (guild, channel),
-            message,
+            guild,
+            crate::conversation::DiscordTurn {
+                channel,
+                message,
+                parent: None,
+                quote: None,
+            },
             input.into(),
             Requester::Discord {
                 user_id: 101,
@@ -1744,7 +1773,7 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
             }))
             .route("/channels/2/messages", post(move |Json(body): Json<Value>| async move {
                 posts.lock().unwrap().push(body);
-                StatusCode::CREATED
+                Json(json!({"id":"1234"}))
             })),
     ).await;
     let config = toml::from_str(&format!(
@@ -1945,8 +1974,13 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
     crate::discord::process(
         &app,
         attempt,
-        (Some(1), 2),
-        message,
+        Some(1),
+        crate::conversation::DiscordTurn {
+            channel: 2,
+            message,
+            parent: None,
+            quote: None,
+        },
         "report WEEKLY".into(),
         Requester::Discord {
             user_id: 101,
@@ -2846,4 +2880,262 @@ async fn dashboard_oauth_registers_refreshes_and_preserves_read_only_selection()
     assert_eq!(removed.status(), StatusCode::SEE_OTHER);
     assert!(!legacy_file.exists());
     assert!(app.db.oauth_payload(id).await.unwrap().is_none());
+}
+
+async fn profile_mcp(
+    State(fixture): State<Arc<Fixture>>,
+    axum::extract::Path(server): axum::extract::Path<String>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let schema = |name, fields: &[&str]| {
+        let properties: serde_json::Map<_, _> = fields
+            .iter()
+            .map(|f| (f.to_string(), json!({"type":"string"})))
+            .collect();
+        json!({"name":name, "annotations":{"readOnlyHint":false}, "inputSchema":{"type":"object","properties":properties,"required":fields}})
+    };
+    let result = match body["method"].as_str().unwrap() {
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+        "tools/list" => json!({"tools":[
+            schema("send_chat_message",&["body","idempotency_key"]),
+            schema("preview_resource_payout",&["clan_id"]),
+            schema("post_resource_payout",&["clan_id","preview_id","idempotency_key"])
+        ]}),
+        "tools/call" => {
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .push(json!({"server":server,"call":body["params"]}));
+            if body["params"]["name"] == "preview_resource_payout" {
+                json!({"structuredContent":{"data":{"amount":75,"preview_id":"original-signed-proposal"}}})
+            } else {
+                json!({"structuredContent":{"status":"queued"}})
+            }
+        }
+        _ => unreachable!(),
+    };
+    Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+}
+
+async fn profile_model(
+    State(fixture): State<Arc<Fixture>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let input = body["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let action = if input.starts_with("draft") {
+        Some(("send_chat_message", json!({"body":input})))
+    } else if input == "payout" {
+        Some(("preview_resource_payout", json!({"clan_id":"bravo"})))
+    } else {
+        None
+    };
+    let output = if let Some((tool, args)) = action {
+        let spec = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|spec| spec["description"].as_str().unwrap().contains(tool))
+            .unwrap();
+        json!({"type":"function_call","name":spec["name"],"call_id":"prepare","arguments":args.to_string()})
+    } else {
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]})
+    };
+    fixture.requests.lock().unwrap().push(body);
+    Json(
+        json!({"status":"completed","model":"test","usage":{"input_tokens":10,"output_tokens":5},"output":[output]}),
+    )
+}
+
+#[tokio::test]
+async fn server_profiles_isolate_tools_and_native_replies_confirm_the_exact_preview() {
+    use crate::{conversation::DiscordTurn, db::DashboardConnection};
+    let fixture = Arc::new(Fixture::default());
+    let app_url = serve(
+        Router::new()
+            .route("/mcp/{name}", post(profile_mcp))
+            .route("/responses", post(profile_model))
+            .with_state(fixture.clone()),
+    )
+    .await;
+    let app = App::with_test_responses(
+        App::new(
+            Config::default(),
+            Secrets::fixture(&[
+                ("OPENAI_API_KEY", "test-api"),
+                ("ADMIN_PASSWORD", "test-dashboard-password"),
+            ]),
+            Db::fixture().await,
+            "csrf".into(),
+        )
+        .unwrap(),
+        format!("{app_url}/responses"),
+    );
+    app.db
+        .save_group(None, "operators", true, &["101".into(), "102".into()])
+        .await
+        .unwrap();
+    let group = app.db.discord_groups().await.unwrap()[0].id;
+    let admin_url = serve(admin::router(app.clone())).await;
+    for (guild, name) in [(1, "alpha"), (2, "bravo")] {
+        let key = ChannelKey {
+            guild,
+            channel: guild + 10,
+        };
+        app.db
+            .add_channel(&app.config, key, name, true)
+            .await
+            .unwrap();
+        app.db
+            .add_connection(
+                name,
+                &format!("{app_url}/mcp/{name}"),
+                Some(&DashboardConnection {
+                    id: name.into(),
+                    oauth: false,
+                    client_id: None,
+                    scopes: String::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        let selection = app.db.selection(name).await.unwrap().unwrap();
+        app.db
+            .grant_tool_scope(
+                &app.config,
+                name,
+                "send_chat_message",
+                ToolScope::Group(group),
+                &selection,
+            )
+            .await
+            .unwrap();
+        for tool in ["preview_resource_payout", "post_resource_payout"] {
+            app.db
+                .grant_tool_scope(&app.config, name, tool, ToolScope::Group(group), &selection)
+                .await
+                .unwrap();
+        }
+        let response = reqwest::Client::new()
+            .post(format!("{admin_url}/servers"))
+            .basic_auth("admin", Some("test-dashboard-password"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form_body(&[
+                ("csrf", "csrf"),
+                ("guild", &guild.to_string()),
+                ("prompt", &format!("Instructions for {name}")),
+                (&format!("connection.{name}"), "1"),
+            ]))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(response.contains("Server settings saved."));
+    }
+    let ask = |user, guild: u64, message, parent, input: &'static str| {
+        let app = app.clone();
+        async move {
+            let channel = guild + 10;
+            let turn = DiscordTurn {
+                channel,
+                message,
+                parent,
+                quote: None,
+            };
+            let requester = Requester::Discord {
+                user_id: user,
+                channel: Some(ChannelKey { guild, channel }),
+            };
+            let attempt = app.db.begin_reply(message).await.unwrap().unwrap();
+            let answer = app
+                .answer_discord(&attempt, input, requester, turn)
+                .await
+                .unwrap();
+            if let Some(turn) = answer.pending_turn {
+                app.conversations.remember(
+                    turn,
+                    &answer.text,
+                    vec![message * 10, message * 10 + 1],
+                );
+            }
+            answer.text
+        }
+    };
+    assert!(ask(101, 1, 100, None, "draft A").await.contains("draft A"));
+    assert!(ask(101, 1, 101, None, "draft B").await.contains("draft B"));
+    assert!(ask(101, 2, 102, None, "draft C").await.contains("bravo"));
+    assert!(
+        ask(102, 1, 103, Some(1000), "confirm")
+            .await
+            .contains("no active preview")
+    );
+    assert!(
+        ask(101, 2, 104, Some(1000), "confirm")
+            .await
+            .contains("no active preview")
+    );
+    assert!(fixture.calls.lock().unwrap().is_empty());
+    assert!(
+        ask(101, 1, 105, Some(1001), "yes, send it")
+            .await
+            .contains("Submitted")
+    );
+    assert!(
+        ask(101, 1, 106, Some(1000), "confirm")
+            .await
+            .contains("already submitted")
+    );
+    app.db
+        .save_server_profile(1, "New instructions", &[])
+        .await
+        .unwrap();
+    assert!(
+        ask(101, 1, 107, Some(1010), "confirm")
+            .await
+            .contains("no active preview")
+    );
+    let payout = ask(101, 2, 108, None, "payout").await;
+    assert!(payout.contains("75") && !payout.contains("original-signed-proposal"));
+    assert!(
+        ask(101, 2, 109, Some(1081), "confirm")
+            .await
+            .contains("Submitted")
+    );
+    let plain = app.db.begin_schedule_preview().await.unwrap();
+    app.answer(&plain, "hello", Requester::Preview)
+        .await
+        .unwrap();
+    {
+        let requests = fixture.requests.lock().unwrap();
+        for (request, name, other) in [
+            (&requests[0], "alpha", "bravo"),
+            (&requests[2], "bravo", "alpha"),
+        ] {
+            assert!(
+                request["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("Instructions for {name}"))
+            );
+            assert!(request["tools"].to_string().contains(name));
+            assert!(!request["tools"].to_string().contains(other));
+        }
+        assert_eq!(requests.last().unwrap()["tools"], json!([]));
+    }
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1]["call"]["name"], "preview_resource_payout");
+    assert_eq!(calls[2]["call"]["name"], "post_resource_payout");
+    assert_eq!(
+        calls[2]["call"]["arguments"]["preview_id"],
+        "original-signed-proposal"
+    );
+    assert_eq!(calls[0]["server"], "alpha");
+    assert_eq!(calls[0]["call"]["arguments"]["body"], "draft A");
+    assert!(calls[0]["call"]["arguments"]["idempotency_key"].is_string());
 }

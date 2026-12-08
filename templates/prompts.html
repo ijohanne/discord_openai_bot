@@ -2,7 +2,7 @@
 {% block content %}
 <header class="page-head">
   <h1>System prompt</h1>
-  <p>Draft, test, and publish instructions for new Discord replies.</p>
+  <p>Draft, test, and publish the shared instructions. Add server-specific instructions in Channels &amp; updates.</p>
 </header>
 <div class="prompt-layout">
   <div class="prompt-work">
@@ -22,11 +22,18 @@
       </form>
     </section>
     <section class="panel" aria-labelledby="preview-heading">
-      <header class="panel-head"><div><h2 id="preview-heading">Test draft</h2><p>Tests use tools enabled for everyone. The answer appears here.</p></div></header>
+      <header class="panel-head"><div><h2 id="preview-heading">Test draft</h2><p>Choose a channel to test its server instructions and read tools. The answer appears here.</p></div></header>
       {% if let Some(draft) = prompts.draft %}
       <form class="form-section" method="post" action="/prompts">
         <input type="hidden" name="csrf" value="{{ chrome.csrf }}">
         <input type="hidden" name="version" value="{{ draft.id }}">
+        <label for="prompt-target">Test context</label>
+        <select id="prompt-target" name="target">
+          <option value="">Shared prompt</option>
+          {% for channel in channels %}
+          <option value="{{ channel.key.guild }}:{{ channel.key.channel }}">{{ channel.label }} · {{ channel.key.channel }} (server {{ channel.key.guild }})</option>
+          {% endfor %}
+        </select>
         <label for="input">Sample mention</label>
         <textarea id="input" name="input" rows="3" maxlength="2000" required></textarea>
         <button class="primary" name="action" value="test" data-pending="Testing draft…">Test v{{ draft.id }}</button>

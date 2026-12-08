@@ -103,7 +103,9 @@ pub struct ToolLog<'a> {
 impl<'a> ToolLog<'a> {
     pub async fn start(self, tool: &str, args: &Value, secrets: &Secrets) -> Option<Recording<'a>> {
         let source = match self.requester {
-            Requester::Preview => "preview",
+            Requester::ServerDm { report: true, .. } => "report_dm",
+            Requester::ServerDm { .. } => "discord_dm",
+            Requester::Preview | Requester::ChannelPreview { .. } => "preview",
             Requester::Scheduled { .. } => "scheduled",
             Requester::Discord {
                 channel: Some(_), ..

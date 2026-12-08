@@ -188,3 +188,13 @@ CREATE TABLE IF NOT EXISTS scheduled_runs (
 );
 
 ALTER TABLE scheduled_runs ADD COLUMN IF NOT EXISTS skipped BIGINT NOT NULL DEFAULT 0 CHECK(skipped IN (0,1));
+
+CREATE TABLE IF NOT EXISTS server_profiles (
+    guild_id TEXT PRIMARY KEY NOT NULL,
+    prompt TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS server_connections (
+    guild_id TEXT NOT NULL REFERENCES server_profiles(guild_id) ON DELETE CASCADE,
+    connection TEXT NOT NULL REFERENCES connections(name) ON DELETE CASCADE,
+    PRIMARY KEY (guild_id, connection)
+);

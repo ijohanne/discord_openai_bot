@@ -207,6 +207,8 @@ button[aria-disabled="true"] { cursor: progress; }
 .group-name { overflow-wrap: anywhere; font-weight: 650; }
 .group-meta { display: flex; flex-wrap: wrap; gap: .25rem .75rem; margin: .25rem 0 0 1rem; color: var(--muted); font-size: .82rem; }
 .dm-allowed { color: var(--accent); }
+.server-connections { width: 100%; min-width: 0; margin: .25rem 0 0; padding: 0; border: 0; }
+.server-connections legend { margin-bottom: .25rem; padding: 0; font-weight: 600; }
 .group-edit { padding: .85rem 0 0; }
 .group-remove { margin-top: .55rem; border-top: 1px solid var(--line); }
 .delivery-layout > .panel { margin-top: 0; }

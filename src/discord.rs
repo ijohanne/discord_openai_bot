@@ -55,10 +55,14 @@ impl Gateway {
 }
 
 pub async fn listen(app: Arc<App>) {
+    let mut intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES;
+    if app.config.discord_message_content {
+        intents |= Intents::MESSAGE_CONTENT;
+    }
     let mut shard = Shard::new(
         ShardId::ONE,
         app.secrets.get("DISCORD_BOT_TOKEN").to_owned(),
-        Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES,
+        intents,
     );
     let mut bot_id = None;
     let flags = EventTypeFlags::READY | EventTypeFlags::RESUMED | EventTypeFlags::MESSAGE_CREATE;
@@ -68,8 +72,9 @@ pub async fn listen(app: Arc<App>) {
             Ok(Event::Ready(ready)) => bot_id = Some(ready.user.id.get()),
             Ok(Event::MessageCreate(message)) => {
                 let Some(bot_id) = bot_id else { continue };
+                let parent = bot_reply_parent(&message, bot_id, &app.conversations);
                 if let Some((requester, input)) =
-                    permitted_input(&app.config, &app.db, &message, bot_id).await
+                    permitted_input(&app.config, &app.db, &message, bot_id, parent.is_some()).await
                 {
                     let app = Arc::clone(&app);
                     let id = message.id.get();
@@ -86,10 +91,33 @@ pub async fn listen(app: Arc<App>) {
                     if let Ok(permit) = Arc::clone(&app.slots).try_acquire_owned() {
                         tokio::spawn(async move {
                             let _permit = permit;
-                            process(&app, attempt, (guild, channel), id, input, requester).await;
+                            process(
+                                &app,
+                                attempt,
+                                guild,
+                                DiscordTurn {
+                                    channel,
+                                    message: id,
+                                    parent,
+                                    quote: message
+                                        .referenced_message
+                                        .as_ref()
+                                        .filter(|m| {
+                                            parent == Some(m.id.get())
+                                                && m.author.id.get() == bot_id
+                                                && m.channel_id == message.channel_id
+                                        })
+                                        .map(|m| m.content.as_str()),
+                                },
+                                input,
+                                requester,
+                            )
+                            .await;
                         });
                     } else {
-                        capture_research_question(&app, attempt.id, requester, &input).await;
+                        if parent.is_none() {
+                            capture_research_question(&app, attempt.id, requester, &input).await;
+                        }
                         finish(&app, attempt.id, Some("Reply concurrency limit reached")).await;
                     }
                 }
@@ -101,11 +129,34 @@ pub async fn listen(app: Arc<App>) {
     eprintln!("Discord gateway stopped. Check the bot token and application settings.");
 }
 
+fn bot_reply_parent(
+    message: &Message,
+    bot_id: u64,
+    conversations: &crate::conversation::Conversations,
+) -> Option<u64> {
+    message
+        .reference
+        .as_ref()
+        .and_then(|r| r.message_id)
+        .map(|id| id.get())
+        .filter(|id| {
+            message.kind == MessageType::Reply
+                && (message.referenced_message.as_ref().is_some_and(|m| {
+                    m.author.id.get() == bot_id
+                        && m.channel_id == message.channel_id
+                        && m.id.get() == *id
+                }) || conversations
+                    .referenced_scope(message.author.id.get(), message.channel_id.get(), *id)
+                    .is_some())
+        })
+}
+
 async fn permitted_input(
     config: &Config,
     db: &Db,
     message: &Message,
     bot_id: u64,
+    replying_to_bot: bool,
 ) -> Option<(Requester, String)> {
     if message.author.bot
         || message.author.id.get() == bot_id
@@ -123,10 +174,11 @@ async fn permitted_input(
     };
     let input = match message.guild_id {
         Some(guild) => {
-            if !message
-                .mentions
-                .iter()
-                .any(|mention| mention.id.get() == bot_id)
+            if (!replying_to_bot
+                && !message
+                    .mentions
+                    .iter()
+                    .any(|mention| mention.id.get() == bot_id))
                 || !db
                     .replies_enabled(
                         config,
@@ -140,7 +192,10 @@ async fn permitted_input(
             {
                 return None;
             }
-            explicit_input(&message.content, bot_id)?
+            explicit_input(&message.content, bot_id).or_else(|| {
+                let text = message.content.trim();
+                (replying_to_bot && !text.is_empty()).then(|| text.to_owned())
+            })?
         }
         None if db.membership(requester).await.ok()?.can_dm => {
             explicit_input(&message.content, bot_id)
@@ -164,33 +219,72 @@ fn explicit_input(content: &str, bot_id: u64) -> Option<String> {
 pub(crate) async fn process(
     app: &App,
     attempt: Attempt,
-    (guild, channel): (Option<u64>, u64),
-    message: u64,
+    guild: Option<u64>,
+    turn: DiscordTurn<'_>,
     input: String,
     requester: Requester,
 ) {
-    let captured = capture_research_question(app, attempt.id, requester, &input).await;
+    let DiscordTurn {
+        channel,
+        message,
+        parent,
+        ..
+    } = turn;
+    let captured =
+        parent.is_none() && capture_research_question(app, attempt.id, requester, &input).await;
     let answer = async {
+        let mut input = input.as_str();
+        let mut requester = requester;
+        if let Requester::Discord {
+            user_id,
+            channel: None,
+        } = requester
+        {
+            let mut selected = parent
+                .and_then(|id| app.conversations.referenced_scope(user_id, channel, id))
+                .flatten();
+            if let Some(command) = input.strip_prefix("server ") {
+                let (id, rest) = command
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((command.trim(), ""));
+                let Ok(guild) = id.parse::<u64>() else {
+                    return Ok(Answer::text("Use `server SERVER_ID your question`."));
+                };
+                selected = Some(guild);
+                input = rest.trim();
+            }
+            if let Some(guild) = selected {
+                if app.db.server_prompt(guild).await?.is_none()
+                    || verify_dm_server(app, guild, user_id).await.is_err()
+                {
+                    return Ok(Answer::text(
+                        "I couldn’t verify access to that server. Check the server ID and your membership.",
+                    ));
+                }
+                requester = Requester::ServerDm {
+                    user_id,
+                    guild,
+                    report: false,
+                };
+            }
+        }
         if input.is_empty() {
             return Ok(Answer {
                 text: "What would you like to ask?".to_owned(),
                 pending_turn: None,
             });
         }
-        match report_reply(app, &attempt, &input, requester).await {
+        match if parent.is_some() {
+            Ok(None)
+        } else {
+            report_reply(app, &attempt, input, requester).await
+        } {
             Ok(Some(text)) => Ok(Answer {
                 text,
                 pending_turn: None,
             }),
-            Ok(None) => {
-                app.answer_discord(
-                    &attempt,
-                    &input,
-                    requester,
-                    DiscordTurn { channel, message },
-                )
-                .await
-            }
+            Ok(None) => app.answer_discord(&attempt, input, requester, turn).await,
             Err(reason) => Err(reason),
         }
     };
@@ -215,13 +309,13 @@ pub(crate) async fn process(
     match answer {
         Ok(answer) => {
             let delivery = post(app, channel, &nonce, &answer.text).await;
-            if captured && let Ok(rendered) = &delivery {
+            if captured && let Ok((rendered, _)) = &delivery {
                 crate::telemetry::capture_reply(&app.db, &app.secrets, attempt.id, rendered).await;
             }
-            if let Ok(ref rendered) = delivery
+            if let Ok((ref rendered, ref ids)) = delivery
                 && let Some(turn) = answer.pending_turn
             {
-                app.conversations.remember(turn, rendered);
+                app.conversations.remember(turn, rendered, ids.clone());
             }
             finish(app, attempt.id, delivery.err()).await;
         }
@@ -241,7 +335,7 @@ pub(crate) async fn process(
                 _ => "I couldn’t complete that request. Please try again.",
             };
             let delivery = post(app, channel, &nonce, message).await;
-            if captured && let Ok(rendered) = delivery {
+            if captured && let Ok((rendered, _)) = delivery {
                 crate::telemetry::capture_reply(&app.db, &app.secrets, attempt.id, &rendered).await;
             }
         }
@@ -313,8 +407,14 @@ async fn report_reply(
     input: &str,
     requester: Requester,
 ) -> Result<Option<String>> {
-    let Requester::Discord { user_id, channel } = requester else {
-        return Ok(None);
+    let requester = match requester {
+        Requester::Discord { user_id, channel } => Requester::Report { user_id, channel },
+        Requester::ServerDm { user_id, guild, .. } => Requester::ServerDm {
+            user_id,
+            guild,
+            report: true,
+        },
+        _ => return Ok(None),
     };
     let input = input.trim_end_matches(['?', '!', '.']).to_ascii_lowercase();
     let explicit = input.strip_prefix("report ");
@@ -337,7 +437,6 @@ async fn report_reply(
         let name = name.strip_prefix("the ").unwrap_or(name);
         normalize_report_alias(name.strip_suffix(" report").unwrap_or(name))
     };
-    let requester = Requester::Report { user_id, channel };
     if let Some(alias) = &alias
         && let Some(program) = app.db.report_program(alias).await?
     {
@@ -571,6 +670,19 @@ pub async fn members(app: &App, guild: u64, query: &str) -> Result<Vec<Directory
     Ok(named_entries(app, entries))
 }
 
+pub async fn verify_dm_server(app: &App, guild: u64, user: u64) -> Result<()> {
+    let member: DiscordMember = directory_get(request(
+        app,
+        Method::GET,
+        &format!("/guilds/{guild}/members/{user}"),
+    ))
+    .await?;
+    if member.user.id != user.to_string() {
+        return Err("Could not verify membership in that server");
+    }
+    Ok(())
+}
+
 pub async fn member_name(app: &App, id: u64) -> Result<DirectoryEntry> {
     let user: DiscordUser =
         directory_get(request(app, Method::GET, &format!("/users/{id}"))).await?;
@@ -614,18 +726,19 @@ pub async fn post<'a>(
     channel: u64,
     nonce: &str,
     content: &'a str,
-) -> Result<Cow<'a, str>> {
+) -> Result<(Cow<'a, str>, Vec<u64>)> {
     let path = format!("/channels/{channel}/messages");
     let rendered = render_markdown(content);
+    let mut ids = Vec::new();
     for (index, part) in message_parts(&rendered, app.config.limits.max_reply_chars).enumerate() {
         let body = if index == 0 {
             reply_body(nonce, part)
         } else {
             reply_body(&format!("{nonce}.{index:x}"), part)
         };
-        post_message(app, &path, &body).await?;
+        ids.push(post_message(app, &path, &body).await?);
     }
-    Ok(rendered)
+    Ok((rendered, ids))
 }
 
 pub(crate) fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
@@ -664,7 +777,11 @@ pub(crate) fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = 
     })
 }
 
-async fn post_message(app: &App, path: &str, body: &Value) -> Result<()> {
+async fn post_message(app: &App, path: &str, body: &Value) -> Result<u64> {
+    #[derive(Deserialize)]
+    struct Posted {
+        id: String,
+    }
     for retry in 0..2 {
         let response = request(app, Method::POST, path)
             .json(body)
@@ -672,7 +789,12 @@ async fn post_message(app: &App, path: &str, body: &Value) -> Result<()> {
             .await
             .map_err(|_| "Could not reach Discord for delivery")?;
         if response.status().is_success() {
-            return Ok(());
+            return response
+                .json::<Posted>()
+                .await
+                .ok()
+                .and_then(|p| p.id.parse().ok())
+                .ok_or("Discord omitted the delivered message ID");
         }
         if response.status() == StatusCode::TOO_MANY_REQUESTS
             && retry == 0
@@ -718,7 +840,8 @@ mod tests {
             let message: Message = serde_json::from_value(event.clone()).unwrap();
             let (config, db) = (&config, &db);
             async move {
-                permitted_input(config, db, &message, 42)
+                let parent = bot_reply_parent(&message, 42, &Default::default());
+                permitted_input(config, db, &message, 42, parent.is_some())
                     .await
                     .map(|(_, input)| input)
             }
@@ -765,6 +888,18 @@ mod tests {
         event["type"] = 19.into();
         event["content"] = "reply with an automatic ping only".into();
         assert_eq!(result(&event).await, None);
+        let mut reply = event.clone();
+        let mut parent = event.clone();
+        parent["id"] = "17".into();
+        parent["author"]["id"] = "42".into();
+        parent["author"]["bot"] = true.into();
+        reply["referenced_message"] = parent;
+        reply["message_reference"] = json!({"message_id":"17","channel_id":"2","guild_id":"1"});
+        reply["mentions"] = json!([]);
+        reply["content"] = "show me more".into();
+        assert_eq!(result(&reply).await.as_deref(), Some("show me more"));
+        reply["referenced_message"]["author"]["id"] = "55".into();
+        assert_eq!(result(&reply).await, None);
         event["guild_id"] = Value::Null;
         assert_eq!(result(&event).await, None);
         assert!(

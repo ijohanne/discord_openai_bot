@@ -2,6 +2,7 @@ mod access;
 mod admin;
 mod channels;
 mod config;
+mod confirmation;
 mod conversation;
 mod db;
 mod discord;
@@ -9,6 +10,7 @@ mod mcp;
 mod oauth;
 mod reports;
 mod schedules;
+mod servers;
 mod telemetry;
 mod workflow;
 

@@ -224,9 +224,10 @@ impl Catalog {
             let page: Page = serde_json::from_value(session.rpc("tools/list", params, None).await?)
                 .map_err(|_| "Invalid MCP tool catalog")?;
             for mut tool in page.tools {
-                tool.read_only = !endpoint
-                    .and_then(|policy| policy.tools.get(&tool.name))
-                    .is_some_and(|policy| policy.write)
+                tool.read_only = !crate::confirmation::requires_review(&tool.name)
+                    && !endpoint
+                        .and_then(|policy| policy.tools.get(&tool.name))
+                        .is_some_and(|policy| policy.write)
                     && tool.annotations.read_only_hint.unwrap_or_else(|| {
                         endpoint.is_some_and(|policy| !policy.require_read_only_hint)
                     });
@@ -264,11 +265,31 @@ impl Catalog {
         Err("MCP tool catalog exceeded the page limit")
     }
 
+    pub fn checked_arguments(
+        &self,
+        tool: &Tool,
+        policy: &ToolPolicy,
+        mut args: Map<String, Value>,
+        secrets: &Secrets,
+    ) -> Result<Map<String, Value>> {
+        // Only accept declared arguments. Server policy always wins over a model-supplied value.
+        args.retain(|key, _| tool.input_schema["properties"].get(key).is_some());
+        args.extend(policy.fixed_arguments.clone());
+        let mut sanitized = Value::Object(args.clone());
+        // Reject credentials if a model attempts to transfer one to this endpoint.
+        secrets.redact_json(&mut sanitized);
+        redact_json(&mut sanitized, &|text| self.session.redact_token(text));
+        if sanitized.as_object() != Some(&args) {
+            return Err("MCP arguments contained credential material");
+        }
+        Ok(args)
+    }
+
     pub async fn call(
         &mut self,
         name: &str,
         policy: &ToolPolicy,
-        mut args: Map<String, Value>,
+        args: Map<String, Value>,
         secrets: &Secrets,
         max_bytes: usize,
         log: Option<ToolLog<'_>>,
@@ -278,17 +299,7 @@ impl Catalog {
             .iter()
             .find(|tool| tool.name == name)
             .ok_or("MCP tool was not approved")?;
-        // Only accept declared arguments. Server policy always wins over a model-supplied value.
-        args.retain(|key, _| tool.input_schema["properties"].get(key).is_some());
-        args.extend(policy.fixed_arguments.clone());
-        let mut args = Value::Object(args);
-        // Reject credentials if a model attempts to transfer one to this endpoint.
-        let original = args.clone();
-        secrets.redact_json(&mut args);
-        redact_json(&mut args, &|text| self.session.redact_token(text));
-        if original != args {
-            return Err("MCP arguments contained credential material");
-        }
+        let args = Value::Object(self.checked_arguments(tool, policy, args, secrets)?);
         let recording = if let Some(log) = log {
             log.start(name, &args, secrets).await
         } else {

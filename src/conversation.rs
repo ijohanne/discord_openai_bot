@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::confirmation::Proposal;
 use serde_json::{Value, json};
 
 use crate::{mcp::trim_bytes, workflow::App};
@@ -14,14 +15,17 @@ const MAX_EXCHANGES: usize = 3;
 const MAX_TEXT_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
-pub struct DiscordTurn {
+pub struct DiscordTurn<'a> {
+    pub quote: Option<&'a str>,
     pub channel: u64,
     pub message: u64,
+    pub parent: Option<u64>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Scope {
     pub revision: u64,
+    pub guild: Option<u64>,
     pub prompt_version: i64,
     pub groups: Vec<String>,
     pub tools: Vec<(String, String, bool)>,
@@ -35,8 +39,11 @@ pub struct PendingTurn {
     scope: Scope,
     used_history: bool,
     input: String,
+    history: VecDeque<Exchange>,
+    pub proposal: Option<Arc<Proposal>>,
 }
 
+#[derive(Clone)]
 struct Exchange {
     input: String,
     reply: String,
@@ -45,14 +52,16 @@ struct Exchange {
 struct Conversation {
     scope: Scope,
     expires: Instant,
-    last_message: u64,
+    key: ConversationKey,
+    deliveries: Vec<u64>,
+    proposal: Option<Arc<Proposal>>,
     exchanges: VecDeque<Exchange>,
 }
 
 #[derive(Default)]
 struct State {
     revision: u64,
-    entries: HashMap<ConversationKey, Conversation>,
+    entries: HashMap<u64, Conversation>,
 }
 
 impl State {
@@ -78,19 +87,26 @@ impl Conversations {
     pub fn begin(
         &self,
         user: u64,
-        turn: DiscordTurn,
+        turn: DiscordTurn<'_>,
         scope: Scope,
         input: &str,
     ) -> (Vec<Value>, PendingTurn) {
         let key = (turn.channel, user);
         let mut state = self.0.lock().expect("lock conversations");
         state.prune(Instant::now());
-        let previous = state.entries.get(&key).filter(|entry| {
-            entry.last_message < turn.message
-                && entry.scope == scope
-                && state.revision == scope.revision
-        });
-        let history: Vec<_> = previous
+        let previous = state
+            .entries
+            .iter()
+            .filter(|(id, entry)| {
+                entry.key == key
+                    && **id < turn.message
+                    && entry.scope == scope
+                    && state.revision == scope.revision
+                    && turn.parent.is_none_or(|id| entry.deliveries.contains(&id))
+            })
+            .max_by_key(|(id, _)| **id)
+            .map(|(_, entry)| entry);
+        let mut history: Vec<_> = previous
             .into_iter()
             .flat_map(|entry| entry.exchanges.iter())
             .flat_map(|exchange| {
@@ -100,64 +116,96 @@ impl Conversations {
                 ]
             })
             .collect();
+        let mut exchanges = previous.map(|e| e.exchanges.clone()).unwrap_or_default();
+        if history.is_empty()
+            && turn.parent.is_some()
+            && let Some(text) = turn.quote.filter(|t| !t.is_empty())
+        {
+            let quote = trim_bytes(text, MAX_TEXT_BYTES);
+            history.push(json!({"role":"assistant","content":quote}));
+            exchanges.push_back(Exchange {
+                input: "Referenced Discord message".into(),
+                reply: quote,
+            });
+        }
         let pending = PendingTurn {
             key,
             message: turn.message,
             scope,
             used_history: !history.is_empty(),
             input: trim_bytes(input, MAX_TEXT_BYTES),
+            history: exchanges,
+            proposal: None,
         };
         (history, pending)
     }
 
     pub fn can_deliver(&self, turn: &PendingTurn) -> bool {
-        !turn.used_history || self.revision() == turn.scope.revision
+        (!turn.used_history && turn.proposal.is_none()) || self.revision() == turn.scope.revision
     }
 
-    pub fn remember(&self, turn: PendingTurn, reply: &str) {
+    pub fn referenced_scope(&self, user: u64, channel: u64, parent: u64) -> Option<Option<u64>> {
+        let state = self.0.lock().expect("lock conversations");
+        state
+            .entries
+            .values()
+            .find(|e| {
+                e.key == (channel, user)
+                    && e.expires > Instant::now()
+                    && e.deliveries.contains(&parent)
+            })
+            .map(|e| e.scope.guild)
+    }
+
+    pub fn proposal(&self, turn: &PendingTurn, parent: u64) -> Option<Arc<Proposal>> {
+        let state = self.0.lock().expect("lock conversations");
+        state
+            .entries
+            .values()
+            .find(|e| {
+                e.key == turn.key
+                    && e.scope == turn.scope
+                    && e.expires > Instant::now()
+                    && e.deliveries.contains(&parent)
+            })?
+            .proposal
+            .clone()
+    }
+
+    pub fn remember(&self, mut turn: PendingTurn, reply: &str, deliveries: Vec<u64>) {
         let mut state = self.0.lock().expect("lock conversations");
         if state.revision != turn.scope.revision {
             return;
         }
         let now = Instant::now();
         state.prune(now);
-        if state
-            .entries
-            .get(&turn.key)
-            .is_some_and(|entry| entry.last_message >= turn.message)
-        {
-            return;
-        }
         if state.entries.len() >= MAX_CONVERSATIONS
-            && !state.entries.contains_key(&turn.key)
-            && let Some(key) = state
+            && let Some(oldest) = state
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires)
-                .map(|(key, _)| *key)
+                .map(|(id, _)| *id)
         {
-            state.entries.remove(&key);
+            state.entries.remove(&oldest);
         }
-        let mut entry = state
-            .entries
-            .remove(&turn.key)
-            .filter(|entry| entry.scope == turn.scope)
-            .unwrap_or(Conversation {
-                scope: turn.scope,
-                expires: now,
-                last_message: turn.message,
-                exchanges: VecDeque::new(),
-            });
-        entry.last_message = turn.message;
-        entry.expires = now + LIFETIME;
-        if entry.exchanges.len() == MAX_EXCHANGES {
-            entry.exchanges.pop_front();
+        if turn.history.len() == MAX_EXCHANGES {
+            turn.history.pop_front();
         }
-        entry.exchanges.push_back(Exchange {
+        turn.history.push_back(Exchange {
             input: turn.input,
             reply: trim_bytes(reply, MAX_TEXT_BYTES),
         });
-        state.entries.insert(turn.key, entry);
+        state.entries.insert(
+            turn.message,
+            Conversation {
+                scope: turn.scope,
+                expires: now + LIFETIME,
+                key: turn.key,
+                deliveries,
+                proposal: turn.proposal,
+                exchanges: turn.history,
+            },
+        );
     }
 }
 
@@ -184,10 +232,13 @@ mod tests {
             DiscordTurn {
                 channel: 9,
                 message,
+                parent: None,
+                quote: None,
             },
             Scope {
                 revision: cache.revision(),
                 prompt_version: 1,
+                guild: None,
                 groups: Vec::new(),
                 tools: Vec::new(),
             },
@@ -199,14 +250,18 @@ mod tests {
     fn invalidation_discards_history_and_prevents_pending_turns_from_restoring_it() {
         let cache = Conversations::default();
         let (_, first) = begin(&cache, 1);
-        cache.remember(first, "First reply");
+        cache.remember(first, "First reply", vec![]);
         let (history, pending) = begin(&cache, 2);
         assert_eq!(history.len(), 2);
         assert!(cache.can_deliver(&pending));
 
         cache.invalidate();
         assert!(!cache.can_deliver(&pending));
-        cache.remember(pending, "Reply generated under the old access policy");
+        cache.remember(
+            pending,
+            "Reply generated under the old access policy",
+            vec![],
+        );
         assert!(begin(&cache, 3).0.is_empty());
     }
 
@@ -215,8 +270,8 @@ mod tests {
         let cache = Conversations::default();
         let (_, older) = begin(&cache, 1);
         let (_, newer) = begin(&cache, 2);
-        cache.remember(newer, "Newer reply");
-        cache.remember(older, "Slow older reply");
+        cache.remember(newer, "Newer reply", vec![]);
+        cache.remember(older, "Slow older reply", vec![]);
         let (history, _) = begin(&cache, 3);
         assert_eq!(history.len(), 2);
         assert_eq!(history[1]["content"], "Newer reply");
