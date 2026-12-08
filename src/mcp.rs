@@ -151,6 +151,9 @@ impl Session {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 Err("MCP endpoint denied authorization")
             }
+            StatusCode::GATEWAY_TIMEOUT => {
+                Err("MCP gateway timed out waiting for the endpoint (HTTP 504)")
+            }
             _ => Err("MCP endpoint returned an HTTP error"),
         }
     }

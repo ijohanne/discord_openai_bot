@@ -70,8 +70,10 @@ CREATE INDEX IF NOT EXISTS research_cases_captured_at ON research_cases(captured
 
 CREATE TABLE IF NOT EXISTS connections (
     name TEXT PRIMARY KEY,
-    endpoint TEXT NOT NULL UNIQUE
+    endpoint TEXT NOT NULL
 );
+
+ALTER TABLE connections DROP CONSTRAINT IF EXISTS connections_endpoint_key;
 
 CREATE TABLE IF NOT EXISTS allowed_tools (
     connection TEXT NOT NULL REFERENCES connections(name) ON DELETE CASCADE,

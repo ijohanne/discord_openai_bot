@@ -689,7 +689,9 @@ async fn add_mcp(app: &App, form: &McpForm) -> Result<()> {
         .add_connection(name, &endpoint, dashboard.as_ref())
         .await?
     {
-        return Err("That name or endpoint is in use, or all eight connection slots are full.");
+        return Err(
+            "That connection name is already in use. Choose a different name for the second account.",
+        );
     }
     Ok(())
 }
@@ -753,11 +755,7 @@ async fn show_mcp_with_policy(
         .config
         .mcp
         .iter()
-        .filter(|(name, endpoint)| {
-            !rows
-                .iter()
-                .any(|(_, saved)| saved == *name || saved == endpoint.url.as_str())
-        })
+        .filter(|(name, _)| !rows.iter().any(|(saved_name, _)| saved_name == *name))
         .map(|(name, endpoint)| EndpointView {
             name: app.secrets.redact(name),
             url: app.secrets.redact(endpoint.url.as_str()),

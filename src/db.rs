@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use chrono::{NaiveDate, Utc};
 use sqlx::{
-    Any, AnyPool, ConnectOptions, Row, Transaction,
+    Any, AnyPool, ConnectOptions, Connection, Row, Transaction,
     any::{AnyConnectOptions, AnyPoolOptions, AnyRow},
     query, query_as, query_scalar,
 };
@@ -159,7 +159,48 @@ impl Db {
         Ok(db)
     }
 
+    // SQLite cannot drop the autoindex behind an inline UNIQUE constraint. Rebuild the
+    // parent on one connection with cascades disabled, then check every foreign key.
+    // Initialization owns the pool exclusively and discards it on failure.
+    async fn migrate_sqlite_connection_urls(&self) -> Result<()> {
+        let mut conn = self.pool.acquire().await.db()?;
+        query("PRAGMA foreign_keys=OFF")
+            .execute(&mut *conn)
+            .await
+            .db()?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.db()?;
+        let has_unique_url: i64 = query_scalar(
+            "SELECT count(*) FROM pragma_index_list('connections') i JOIN pragma_index_info(i.name) c
+             WHERE i.origin='u' AND c.name='endpoint'",
+        ).fetch_one(&mut *tx).await.db()?;
+        if has_unique_url > 0 {
+            sqlx::raw_sql(
+                "CREATE TABLE connections_migrating (name TEXT PRIMARY KEY, endpoint TEXT NOT NULL);
+                 INSERT INTO connections_migrating(name,endpoint) SELECT name,endpoint FROM connections;
+                 DROP TABLE connections;
+                 ALTER TABLE connections_migrating RENAME TO connections;",
+            ).execute(&mut *tx).await.db()?;
+            if query("PRAGMA foreign_key_check")
+                .fetch_optional(&mut *tx)
+                .await
+                .db()?
+                .is_some()
+            {
+                return Err("Invalid references after migrating MCP connections");
+            }
+        }
+        tx.commit().await.db()?;
+        query("PRAGMA foreign_keys=ON")
+            .execute(&mut *conn)
+            .await
+            .db()?;
+        Ok(())
+    }
+
     async fn initialize(&self) -> Result<()> {
+        if self.backend == DatabaseBackend::Sqlite {
+            self.migrate_sqlite_connection_urls().await?;
+        }
         let mut tx = self.transaction().await?;
         let schema = match self.backend {
             DatabaseBackend::Sqlite => SQLITE_SCHEMA,
@@ -474,9 +515,23 @@ impl Db {
         dashboard: Option<&DashboardConnection>,
     ) -> Result<bool> {
         let mut tx = self.transaction().await?;
+        // SQLite already has the writer lock. Serialize the capacity check across
+        // PostgreSQL clients too, including concurrent additions with distinct names.
+        if self.backend == DatabaseBackend::Postgres {
+            query("LOCK TABLE connections IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .db()?;
+        }
+        let count: i64 = query_scalar("SELECT count(*) FROM connections")
+            .fetch_one(&mut *tx)
+            .await
+            .db()?;
+        if count >= 8 {
+            return Err("All eight MCP connection slots are in use.");
+        }
         let changed = query(
-            "INSERT INTO connections (name, endpoint) SELECT $1,$2
-             WHERE (SELECT count(*) FROM connections) < 8 ON CONFLICT DO NOTHING",
+            "INSERT INTO connections (name, endpoint) VALUES ($1,$2) ON CONFLICT(name) DO NOTHING",
         )
         .bind(name)
         .bind(endpoint)
@@ -662,6 +717,88 @@ pub(crate) fn sqlite_url(path: &Path, mode: &str) -> Result<String> {
 
 fn utc_stamp() -> String {
     Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn migrate_connections_and_authorize_each_account_separately() {
+    let db = Db::fixture().await;
+    let legacy_schema = match db.backend {
+        DatabaseBackend::Sqlite => {
+            "DROP TABLE connections;
+            CREATE TABLE connections(name TEXT PRIMARY KEY, endpoint TEXT NOT NULL UNIQUE);"
+        }
+        DatabaseBackend::Postgres => "ALTER TABLE connections ADD UNIQUE(endpoint)",
+    };
+    sqlx::raw_sql(legacy_schema)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let url = "https://example.com/mcp";
+    let sk7 = DashboardConnection {
+        id: "sk7-id".into(),
+        oauth: true,
+        client_id: None,
+        scopes: String::new(),
+    };
+    let main = DashboardConnection {
+        id: "main-id".into(),
+        ..sk7.clone()
+    };
+    assert!(db.add_connection("SK7", url, Some(&sk7)).await.unwrap());
+    query("INSERT INTO oauth_credentials(connection_id,ciphertext) VALUES ($1,$2)")
+        .bind(&sk7.id)
+        .bind(&[1_u8, 2][..])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    query("INSERT INTO allowed_tools(connection,tool) VALUES ('SK7','list_periods')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.save_server_profile(123, "SK7 prompt", &["SK7".into()])
+        .await
+        .unwrap();
+
+    db.initialize().await.unwrap();
+    db.initialize().await.unwrap();
+    assert!(db.add_connection("Main", url, Some(&main)).await.unwrap());
+    assert!(!db.add_connection("Main", url, None).await.unwrap());
+    assert!(db.oauth_payload(&main.id).await.unwrap().is_none());
+    assert!(
+        db.selection("Main")
+            .await
+            .unwrap()
+            .unwrap()
+            .tools
+            .is_empty()
+    );
+    db.remove_connection("Main").await.unwrap();
+    assert_eq!(db.oauth_payload(&sk7.id).await.unwrap(), Some(vec![1, 2]));
+    assert_eq!(
+        db.selection("SK7").await.unwrap().unwrap().tools,
+        ["list_periods"]
+    );
+    let assigned: (String, String) = query_as(
+        "SELECT prompt, connection FROM server_profiles JOIN server_connections USING(guild_id)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(assigned, ("SK7 prompt".into(), "SK7".into()));
+    assert!(db.add_connection("Main", url, Some(&main)).await.unwrap());
+    for i in 2..8 {
+        assert!(
+            db.add_connection(&format!("account-{i}"), url, None)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        db.add_connection("extra", url, None).await,
+        Err("All eight MCP connection slots are in use.")
+    );
 }
 
 fn prompt_row(row: &AnyRow) -> Result<Prompt> {
