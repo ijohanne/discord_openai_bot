@@ -460,6 +460,7 @@ async fn deliver(app: &App, run: &ScheduleRun, started: DateTime<Utc>) -> Result
         schedule.target.channel,
         &format!("s{}", run.attempt.id),
         &text,
+        None,
     )
     .await
     .map(|_| ())

@@ -375,7 +375,7 @@ pub(crate) async fn process(
     });
     match answer {
         Ok(answer) => {
-            let delivery = post(app, channel, &nonce, &answer.text).await;
+            let delivery = post(app, channel, &nonce, &answer.text, Some(message)).await;
             if captured && let Ok((rendered, _)) = &delivery {
                 crate::telemetry::capture_reply(&app.db, &app.secrets, attempt.id, rendered).await;
             }
@@ -388,7 +388,7 @@ pub(crate) async fn process(
         }
         Err(reason) => {
             finish(app, attempt.id, Some(reason)).await;
-            let message = match reason {
+            let text = match reason {
                 MODEL_OUTPUT_LIMIT => {
                     "I ran out of room for that answer. Try asking for a shorter answer."
                 }
@@ -401,7 +401,7 @@ pub(crate) async fn process(
                 CONTEXT_CHANGED => "My access changed while I was answering. Please ask again.",
                 _ => "I couldn’t complete that request. Please try again.",
             };
-            let delivery = post(app, channel, &nonce, message).await;
+            let delivery = post(app, channel, &nonce, text, Some(message)).await;
             if captured && let Ok((rendered, _)) = delivery {
                 crate::telemetry::capture_reply(&app.db, &app.secrets, attempt.id, &rendered).await;
             }
@@ -572,15 +572,22 @@ pub async fn finish(app: &App, id: i64, failure: Option<&'static str>) {
     }
 }
 
-fn reply_body(nonce: &str, content: &str) -> Value {
-    // A native Discord reply requires Read Message History. Send an in-channel answer.
-    json!({
+fn reply_body(nonce: &str, content: &str, reply_to: Option<u64>) -> Value {
+    let mut body = json!({
         "content": content,
         "allowed_mentions": {"parse": [], "users": [], "roles": [], "replied_user": false},
         "flags": 4,
         "nonce": nonce,
         "enforce_nonce": true
-    })
+    });
+    if let Some(message) = reply_to {
+        body["message_reference"] = json!({
+            "type": 0,
+            "message_id": message.to_string(),
+            "fail_if_not_exists": false
+        });
+    }
+    body
 }
 
 fn request(app: &App, method: Method, path: &str) -> RequestBuilder {
@@ -793,17 +800,18 @@ pub async fn post<'a>(
     channel: u64,
     nonce: &str,
     content: &'a str,
+    reply_to: Option<u64>,
 ) -> Result<(Cow<'a, str>, Vec<u64>)> {
     let path = format!("/channels/{channel}/messages");
     let rendered = render_markdown(content);
     let mut ids = Vec::new();
     for (index, part) in message_parts(&rendered, app.config.limits.max_reply_chars).enumerate() {
         let body = if index == 0 {
-            reply_body(nonce, part)
+            reply_body(nonce, part, reply_to)
         } else {
-            reply_body(&format!("{nonce}.{index:x}"), part)
+            reply_body(&format!("{nonce}.{index:x}"), part, None)
         };
-        ids.push(post_message(app, &path, &body).await?);
+        ids.push(post_message(app, &path, body).await?);
     }
     Ok((rendered, ids))
 }
@@ -844,18 +852,24 @@ pub(crate) fn message_parts(mut text: &str, max: usize) -> impl Iterator<Item = 
     })
 }
 
-async fn post_message(app: &App, path: &str, body: &Value) -> Result<u64> {
+async fn post_message(app: &App, path: &str, mut body: Value) -> Result<u64> {
     #[derive(Deserialize)]
     struct Posted {
         id: String,
     }
-    for retry in 0..2 {
+    #[derive(Deserialize)]
+    struct DiscordError {
+        code: u64,
+    }
+    let mut retried_rate_limit = false;
+    loop {
         let response = request(app, Method::POST, path)
-            .json(body)
+            .json(&body)
             .send()
             .await
             .map_err(|_| "Could not reach Discord for delivery")?;
-        if response.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
             return response
                 .json::<Posted>()
                 .await
@@ -863,8 +877,8 @@ async fn post_message(app: &App, path: &str, body: &Value) -> Result<u64> {
                 .and_then(|p| p.id.parse().ok())
                 .ok_or("Discord omitted the delivered message ID");
         }
-        if response.status() == StatusCode::TOO_MANY_REQUESTS
-            && retry == 0
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && !retried_rate_limit
             && let Some(seconds) = response
                 .headers()
                 .get("retry-after")
@@ -872,12 +886,23 @@ async fn post_message(app: &App, path: &str, body: &Value) -> Result<u64> {
                 .and_then(|value| value.parse::<f64>().ok())
                 .filter(|seconds| (0.0..=5.0).contains(seconds))
         {
+            retried_rate_limit = true;
             tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+            continue;
+        }
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)
+            && let Some(fields) = body.as_object_mut()
+            && fields.contains_key("message_reference")
+            && response
+                .json::<DiscordError>()
+                .await
+                .is_ok_and(|error| matches!(error.code, 160002 | 160009))
+        {
+            fields.remove("message_reference");
             continue;
         }
         return Err("Discord rejected the message");
     }
-    Err("Discord delivery retry limit reached")
 }
 
 #[cfg(test)]
@@ -989,7 +1014,7 @@ mod tests {
             Some("hello   there")
         );
         assert_eq!(explicit_input("hello <@&42> <@420> @everyone", 42), None);
-        let body = reply_body("36", "@everyone <@42> <@&42>");
+        let body = reply_body("36", "@everyone <@42> <@&42>", None);
         assert_eq!(body["allowed_mentions"]["parse"], json!([]));
         assert_eq!(body["allowed_mentions"]["replied_user"], false);
         assert!(body.get("message_reference").is_none());

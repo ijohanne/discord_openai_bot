@@ -561,9 +561,12 @@ async fn dm_shortcuts_verify_membership_and_bind_replies_to_one_server() {
             },
         )
         .await;
+        let calls = fixture.calls.lock().unwrap();
+        let reply = calls.last().unwrap();
+        assert_eq!(reply["content"], expected);
         assert_eq!(
-            fixture.calls.lock().unwrap().last().unwrap()["content"],
-            expected
+            reply["message_reference"]["message_id"],
+            message.to_string()
         );
     }
 }
@@ -1055,7 +1058,7 @@ async fn markdown_rankings_are_rendered_before_ordered_discord_delivery() {
     .collect::<Vec<_>>()
     .join("\n");
 
-    crate::discord::post(&app, 42, "500", &ranking)
+    crate::discord::post(&app, 42, "500", &ranking, Some(499))
         .await
         .unwrap();
 
@@ -1070,6 +1073,15 @@ async fn markdown_rankings_are_rendered_before_ordered_discord_delivery() {
         assert_eq!(message["nonce"], expected_nonce);
         assert_eq!(message["enforce_nonce"], true);
         assert_eq!(message["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(message["allowed_mentions"]["replied_user"], false);
+        if index == 0 {
+            assert_eq!(
+                message["message_reference"],
+                json!({"type":0,"message_id":"499","fail_if_not_exists":false})
+            );
+        } else {
+            assert!(message.get("message_reference").is_none());
+        }
         assert!(message["content"].as_str().unwrap().encode_utf16().count() <= 64);
     }
     let posted: Vec<_> = messages
@@ -1081,6 +1093,71 @@ async fn markdown_rankings_are_rendered_before_ordered_discord_delivery() {
         .map(|rank| format!("**{rank}. Player {rank:02}** · Points: {rank}"))
         .collect::<Vec<_>>();
     assert_eq!(posted, expected);
+}
+
+#[tokio::test]
+async fn discord_falls_back_to_a_plain_message_only_for_reply_permission_errors() {
+    let fixture = Arc::new(Fixture::default());
+    let discord_url = serve(
+        Router::new()
+            .route(
+                "/channels/42/messages",
+                post(
+                    |State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                        let error = match (body["nonce"].as_str(), body.get("message_reference")) {
+                            (Some("500"), Some(_)) => Some((StatusCode::FORBIDDEN, 160002)),
+                            (Some("501"), Some(_)) => Some((StatusCode::BAD_REQUEST, 160009)),
+                            (Some("502"), _) => Some((StatusCode::FORBIDDEN, 50013)),
+                            (Some("503"), _) => Some((StatusCode::BAD_GATEWAY, 160002)),
+                            _ => None,
+                        };
+                        fixture.requests.lock().unwrap().push(body);
+                        match error {
+                            Some((status, code)) => {
+                                (status, Json(json!({"code":code}))).into_response()
+                            }
+                            None => Json(json!({"id":"1234"})).into_response(),
+                        }
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&fixture)),
+    )
+    .await;
+    let app = App::with_test_discord(
+        App::new(
+            Config::default(),
+            Secrets::fixture(&[("DISCORD_BOT_TOKEN", "synthetic-discord-credential")]),
+            Db::fixture().await,
+            "form-token".into(),
+        )
+        .unwrap(),
+        discord_url,
+    );
+    for (nonce, falls_back) in [("500", true), ("501", true), ("502", false), ("503", false)] {
+        let delivery = crate::discord::post(&app, 42, nonce, "An answer.", Some(499)).await;
+        if falls_back {
+            assert_eq!(delivery.unwrap().1, vec![1234]);
+        } else {
+            assert!(delivery.is_err());
+        }
+    }
+
+    let messages = fixture.requests.lock().unwrap();
+    assert_eq!(messages.len(), 6);
+    for (first, retry) in [(&messages[0], &messages[1]), (&messages[2], &messages[3])] {
+        let mut plain = first.clone();
+        assert!(
+            plain
+                .as_object_mut()
+                .unwrap()
+                .remove("message_reference")
+                .is_some()
+        );
+        assert_eq!(&plain, retry);
+    }
+    assert_eq!(messages[4]["nonce"], "502");
+    assert_eq!(messages[5]["nonce"], "503");
 }
 
 #[tokio::test]
@@ -2044,6 +2121,7 @@ async fn scheduled_previews_share_live_read_access_without_saving_or_posting() {
         );
         assert_eq!(records[0]["allowed_mentions"]["parse"], json!([]));
         assert_eq!(records[0]["enforce_nonce"], true);
+        assert!(records[0].get("message_reference").is_none());
     }
     let stats = app.db.overview(7).await.unwrap();
     assert_eq!(stats.replies, 0);
