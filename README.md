@@ -124,6 +124,8 @@ The default OAuth callback is `http://127.0.0.1:3030/mcp/oauth/callback`. For re
 
 A deployment can add a tool policy under `mcp` for the exact URL, including `fixed_arguments` and `result_fields`. That policy applies to browser-authorized connections too. Use individual JSON Pointers from `structuredContent` when excluding fields. A deployment may additionally provision a scoped bearer `credential` and add it through **Use an endpoint from the deployment configuration**. Use `require_read_only_hint = false` only with a reviewed deployment policy for older servers that omit annotations. Set `write = true` on an individual tool policy to require a group grant regardless of its advertised annotation.
 
+With read access to Runekist’s `get_clan_development` and no `result_fields` filter, Discord replies and channel previews can render full English Guardsmen and Specialists lists directly from Runekist’s groups. The bot recounts names after exact, case-insensitive exclusions, lists maximum-tier players together and distinguishes conflicting research from missing progress. Individual questions and custom reports still use ordinary lookups.
+
 The bot supports MCP Streamable HTTP revisions 2025-03-26 through 2025-11-25 for tool calls, including JSON and SSE replies. Use HTTPS for remote endpoints. For local testing, the app also accepts HTTP on a loopback MCP endpoint. [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ## Adding a second Discord server

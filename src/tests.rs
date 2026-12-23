@@ -2393,6 +2393,177 @@ async fn hourly_schedules_upgrade_old_databases_and_keep_their_cadence() {
 }
 
 #[tokio::test]
+async fn discord_renders_clan_tier_groups_without_a_model_transcription() {
+    async fn development(
+        State(fixture): State<Arc<Fixture>>,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        let result = match body["method"].as_str().unwrap() {
+            "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+            "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+            "tools/list" => json!({"tools":[{
+                "name":"get_clan_development","annotations":{"readOnlyHint":true},
+                "inputSchema":{"type":"object","properties":{
+                    "clan_id":{"type":"string"},"category":{"type":"string"},"cutoff":{"type":"integer"}
+                },"required":["clan_id"]}
+            }]}),
+            "tools/call" => {
+                fixture.calls.lock().unwrap().push(body["params"].clone());
+                let above: Vec<_> = (1..=96)
+                    .map(|n| json!({"name":format!("Mock roster member {n:02}"),"level":9}))
+                    .collect();
+                json!({"structuredContent":{
+                    "coverage":{"truncated":false,"roster_stale":false,"roster_observed_at":"2026-12-23T12:42:00Z"},
+                    "data":{"category":"guardsmen","cutoff":8,"total":100,"tiers":[
+                        {"tier":9,"total":2,"groups":[{"status":"maximum_tier","count":2,"players":[
+                            {"name":"Ada","level":null},{"name":"Zoe","level":null}
+                        ]}]},
+                        {"tier":8,"total":98,"groups":[
+                            {"status":"at_or_below","count":2,"players":[
+                                {"name":"Counter","level":7},{"name":"Counterpart","level":8}
+                            ]},
+                            {"status":"above","count":96,"players":above}
+                        ]}
+                    ]}
+                }})
+            }
+            method => panic!("unexpected MCP method {method}"),
+        };
+        Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+    }
+
+    async fn model(State(fixture): State<Arc<Fixture>>, Json(body): Json<Value>) -> Json<Value> {
+        let output = if body["input"].as_array().unwrap().len() == 1 {
+            let mut args = json!({"clan_id":"test-clan","category":"guardsmen","cutoff":8});
+            if body["input"][0]["content"] != "Which tier is Ada?" {
+                args["discord_roster"] = json!({"exclude_names":["counter"]});
+            }
+            json!({"type":"function_call","name":body["tools"][0]["name"],"call_id":"roster",
+                "arguments":args.to_string()})
+        } else {
+            json!({"type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"Ada is G9."}
+            ]})
+        };
+        fixture.requests.lock().unwrap().push(body);
+        Json(
+            json!({"status":"completed","model":"test","output":[output],
+            "usage":{"input_tokens":10,"output_tokens":5}}),
+        )
+    }
+
+    let fixture = Arc::new(Fixture::default());
+    let url = serve(
+        Router::new()
+            .route("/mcp", post(development))
+            .route("/responses", post(model))
+            .with_state(Arc::clone(&fixture)),
+    )
+    .await;
+    let config = toml::from_str(&format!(
+        r#"
+        [[channels]]
+        guild_id = "1"
+        channel_id = "2"
+        [mcp.test]
+        url = "{url}/mcp"
+        [mcp.test.tools.get_clan_development]
+        "#
+    ))
+    .unwrap();
+    let secrets = Secrets::fixture(&[("OPENAI_API_KEY", "synthetic-openai-credential")]);
+    let app = App::with_test_responses(
+        App::new(config, secrets, Db::fixture().await, "csrf".into()).unwrap(),
+        format!("{url}/responses"),
+    );
+    let channel = ChannelKey {
+        guild: 1,
+        channel: 2,
+    };
+    app.db.add_connection("test", "test", None).await.unwrap();
+    app.db
+        .grant_tool_scope(
+            &app.config,
+            "test",
+            "get_clan_development",
+            ToolScope::Channel(channel),
+            &app.db.selection("test").await.unwrap().unwrap(),
+        )
+        .await
+        .unwrap();
+    let requester = Requester::Discord {
+        user_id: 101,
+        channel: Some(channel),
+    };
+    let turn = |message| crate::conversation::DiscordTurn {
+        channel: 2,
+        message,
+        parent: None,
+        quote: None,
+    };
+    let attempt = app.db.begin_reply(500).await.unwrap().unwrap();
+    let answer = app
+        .answer_discord(
+            &attempt,
+            "Group everyone except Counter by Guardsmen tier and progress at or below 8/10 versus above.",
+            requester,
+            turn(500),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        *fixture.calls.lock().unwrap(),
+        vec![json!({
+            "name":"get_clan_development","arguments":{"clan_id":"test-clan","category":"guardsmen","cutoff":8}
+        })]
+    );
+    assert!(answer.text.contains("99 players"));
+    assert!(answer.text.contains("1 excluded"));
+    let row = |label: &str| {
+        answer
+            .text
+            .lines()
+            .find(|line| line.contains(label))
+            .unwrap()
+    };
+    let maximum = row("G9");
+    assert!(maximum.contains("(2)") && maximum.contains("Ada") && maximum.contains("Zoe"));
+    let below = row("8/10 or below");
+    assert!(below.contains("G8") && below.contains("(1)") && below.ends_with("Counterpart"));
+    let above = row("Above 8/10");
+    assert!(
+        above.contains("G8") && above.contains("(96)") && above.ends_with("Mock roster member 96")
+    );
+    for name in ["Ada", "Zoe", "Counter"] {
+        assert_eq!(answer.text.matches(name).count(), 1);
+    }
+    assert!(answer.pending_turn.is_some());
+
+    // An ordinary question still returns the bounded lookup to the model.
+    let attempt = app.db.begin_reply(501).await.unwrap().unwrap();
+    let answer = app
+        .answer_discord(&attempt, "Which tier is Ada?", requester, turn(501))
+        .await
+        .unwrap();
+    assert_eq!(answer.text, "Ada is G9.");
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[0]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("discord_roster")
+    );
+    assert!(requests[0]["tools"][0]["parameters"]["properties"]["discord_roster"].is_object());
+    let data = requests[2]["input"][2]["output"].as_str().unwrap();
+    assert!(data.contains("Ada"));
+    assert!(data.ends_with("[truncated]"));
+    assert!(data.len() <= app.config.limits.max_tool_result_bytes);
+}
+
+#[tokio::test]
 async fn read_only_lookup_counts_both_api_calls_and_prompt_rollback() {
     let fixture = Arc::new(Fixture::default());
     let fixtures_url = serve(

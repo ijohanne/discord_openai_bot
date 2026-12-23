@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use url::Url;
 
+mod development;
+
 use crate::{
     access::Requester,
     config::{
@@ -424,9 +426,17 @@ impl App {
             return Err("Direct message access was revoked");
         }
         let (mut catalogs, bindings) = self.bindings(requester, None).await?;
+        let interactive = turn.is_some() || matches!(requester, Requester::ChannelPreview { .. });
+        let can_list = |binding: &Binding| interactive && development::can_list(binding);
         let mut specs: Vec<Value> = bindings
             .iter()
-            .map(|binding| binding.spec.clone())
+            .map(|binding| {
+                let mut spec = binding.spec.clone();
+                if can_list(binding) {
+                    development::offer_list(&mut spec);
+                }
+                spec
+            })
             .collect();
         if turn.is_some() {
             for binding in bindings.iter().filter(|b| {
@@ -455,6 +465,9 @@ impl App {
             self.secrets
                 .redact(&instructions_for(&prompt, requester, &membership.groups));
         let input = self.secrets.redact(input);
+        if bindings.iter().any(can_list) {
+            instructions.push_str(development::LIST_INSTRUCTIONS);
+        }
         if turn.is_some() {
             instructions.push_str("\nWhen asked for a draft or preview, prepare the exact action using its prepare function or provider preview. Outbound send tools and final writes paired with a provider preview always produce a proposal for review. Run the provider preview first when available. Ask for missing information. The user confirms a displayed proposal by replying to its message. In a DM, the user can type `servers` to list their server shortcuts, then start a question with `alias: their question`. The numeric `server SERVER_ID their question` form also works.");
         }
@@ -590,7 +603,15 @@ impl App {
                 } else {
                     name
                 };
-                let (binding, args) = parse_call(call, binding_name, &bindings)?;
+                let (binding, mut args) = parse_call(call, binding_name, &bindings)?;
+                let roster = if can_list(binding) {
+                    development::take_list(&mut args)?
+                } else {
+                    None
+                };
+                if roster.is_some() && calls.len() != 1 {
+                    return Err("Request one roster at a time");
+                }
                 let target = confirmation::paired_write(&binding.tool);
                 if let Some(pending) = pending_turn.as_mut()
                     && !binding.read_only
@@ -616,19 +637,37 @@ impl App {
                     pending.proposal = Some(Arc::new(action));
                     return Ok(Answer { text, pending_turn });
                 }
+                // A direct roster consumes the full report locally. Anything
+                // sent back to the model, including errors, keeps its own limit.
+                let model_limit = self.config.limits.max_tool_result_bytes;
+                let result_limit = if roster.is_some() {
+                    MAX_SCRIPT_TOOL_RESULT_BYTES
+                } else {
+                    model_limit
+                };
                 let output = match self
                     .execute_binding(
                         binding,
                         &mut catalogs,
                         requester,
                         args.clone(),
-                        self.config.limits.max_tool_result_bytes,
+                        result_limit,
                         attempt.id,
                     )
                     .await?
                 {
                     ToolOutput::Data(data) => {
                         failed_lookups.remove(name);
+                        if let Some(roster) = roster {
+                            if !failed_lookups.is_empty() {
+                                return Err("A read-only MCP lookup could not be completed");
+                            }
+                            let text = roster.render(&data)?;
+                            return Ok(Answer {
+                                text: self.secrets.redact(&text),
+                                pending_turn,
+                            });
+                        }
                         if let (Some(target), Some(pending)) = (target, pending_turn.as_mut())
                             && let Some(write) = bindings.iter().find(|b| {
                                 b.connection == binding.connection
@@ -662,7 +701,7 @@ impl App {
                     }
                     ToolOutput::ReadError(error) => {
                         failed_lookups.insert(name.to_owned());
-                        error
+                        crate::mcp::trim_bytes(&error, model_limit)
                     }
                 };
                 outputs
